@@ -279,10 +279,11 @@
                     <span data-i18n="preconfig_label">Pre-configure before flashing (optional)</span>
                 </a>
                 <div id="inject-panel" class="d-none mt-2">
-                    <div class="d-flex flex-wrap gap-2">
+                    <!-- A form only so the browser has one around the password field; nothing submits it. -->
+                    <form class="d-flex flex-wrap gap-2" onsubmit="return false">
                         <input id="wifi-ssid" class="form-control form-control-sm" style="max-width:14rem" autocomplete="off" data-i18n-ph="wifi_ssid_ph" placeholder="Wi-Fi SSID">
                         <input id="wifi-psk" type="password" class="form-control form-control-sm" style="max-width:14rem" autocomplete="off" data-i18n-ph="wifi_psk_ph" placeholder="Wi-Fi password">
-                    </div>
+                    </form>
                     <input id="ssh-key" class="form-control form-control-sm mt-2" autocomplete="off" data-i18n-ph="ssh_key_ph" placeholder="SSH public key for root login (optional)">
                     <div id="extra-files" class="mt-1"></div>
                     <button type="button" id="add-file-btn" class="btn btn-sm btn-outline-secondary mt-2" onclick="addExtraFileRow()" data-i18n="add_file_btn">+ Add a file</button>
