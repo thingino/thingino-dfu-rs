@@ -1877,7 +1877,7 @@ Object.assign(window, { connectDevice, doBootstrap, selectFirmware, firmwareSele
                         doDiag, closeDiag, copyDiag, openAbout, closeAbout, setHelp, setDebug, setVerify, setReboot, setAdvanced, setReleases,
                         openSettings, closeSettings, openWindowsHelp, closeWindowsHelp, saveSettings, toggleRemoteFields,
                         toggleAdvanced, customSplSelected, customUbootSelected, clearCustomBootloader,
-                        selectRemoteDevice, toggleReleases, releaseChanged, flashFromRelease, addExtraFileRow,
+                        selectRemoteDevice, toggleReleases, branchChanged, releaseChanged, flashFromRelease, addExtraFileRow,
                         setInject, toggleInject });
 
 (function() {
