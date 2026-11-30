@@ -23,6 +23,11 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
+ignore = [
+    # chrono is flagged unmaintained with no fixed version. It is only a build
+    # dependency of esp-idf-sys (via build-time), never in a shipped binary.
+    { id = "RUSTSEC-2026-0543", reason = "build-time only, through esp-idf-sys; no upgrade exists" },
+]
 
 [licenses]
 version = 2
