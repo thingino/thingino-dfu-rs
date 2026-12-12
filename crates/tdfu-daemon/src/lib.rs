@@ -35,7 +35,9 @@ pub mod errors;
 pub mod listen;
 pub mod logging;
 pub mod serve;
+pub mod threaded;
 pub mod transport;
+pub mod watchdog;
 
 pub use clock::TokioClock;
 

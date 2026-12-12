@@ -248,6 +248,11 @@ impl HttpConn {
         self.wire.peer()
     }
 
+    /// Has the peer gone? See `Wire::peer_closed`.
+    pub(super) fn peer_closed(&self) -> bool {
+        self.wire.peer_closed()
+    }
+
     /// The deadlines in force.
     pub(super) const fn timeouts(&self) -> super::Timeouts {
         self.wire.timeouts()

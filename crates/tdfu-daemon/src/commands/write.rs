@@ -100,7 +100,7 @@ where
     let busy = state.busy(Activity::Writing);
 
     let target = match state.row(*index) {
-        Ok(row) => Target::of_row(*index, row),
+        Ok(row) => Target::of_row(*index, &row),
         Err(error) => return Ok(Reply::failed("write", &error)),
     };
     // The queue is opened before the wait so the probe's recovery note (a wedged gadget a
@@ -194,7 +194,7 @@ where
     let _busy = state.busy(Activity::Erasing);
 
     let target = match state.row(*index) {
-        Ok(row) => Target::of_row(*index, row),
+        Ok(row) => Target::of_row(*index, &row),
         Err(error) => return Ok(Reply::failed("erase", &error)),
     };
     // No alt selector: the C passes `NULL` here (`dfu-remote/main.c:519`) and discards
@@ -256,7 +256,7 @@ where
     let busy = state.busy(Activity::Writing);
 
     let target = match state.row(head.index) {
-        Ok(row) => Target::of_row(head.index, row),
+        Ok(row) => Target::of_row(head.index, &row),
         Err(error) => return Ok(Reply::failed("write", &error)),
     };
     let queue = Queue::new();

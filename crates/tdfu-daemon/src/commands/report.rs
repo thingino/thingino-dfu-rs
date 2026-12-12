@@ -478,6 +478,9 @@ pub async fn pump_with<W: Wire, T>(
     let attached = conn.logs_enabled_for(cmd) || conn.narrates();
     let mut pacing = Pacing::default();
     loop {
+        // Alive, and still wanted: a client that has gone ends the operation here, where
+        // the future is dropped and the device released, instead of after it.
+        conn.vigil()?;
         // One step: the future finished, or there is progress to flush, or the future
         // waits on its streams. It answers `Pending` only when the future is pending
         // with nothing to flush and nothing to serve, so the future's own waker is what

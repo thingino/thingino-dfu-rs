@@ -184,6 +184,25 @@ impl Wire {
         self.stream.peer_addr().ok()
     }
 
+    /// Has the peer closed or reset the connection?
+    ///
+    /// A peek, so nothing is consumed and nothing is awaited: `WouldBlock` is a peer that
+    /// is merely quiet, and bytes waiting are a request already on its way, so only an
+    /// end of stream (`Ok(0)`) or a reset says the client is gone. This is what notices
+    /// a client killed by its own timeout while the daemon is busy on the USB side, where
+    /// the socket would otherwise sit in CLOSE-WAIT unnoticed until the operation ended.
+    pub(crate) fn peer_closed(&self) -> bool {
+        let mut byte = [core::mem::MaybeUninit::<u8>::uninit(); 1];
+        match socket2::SockRef::from(&self.stream).peek(&mut byte) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(error) => !matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ),
+        }
+    }
+
     /// Bytes already read from the socket and not yet consumed.
     fn ready(&self) -> &[u8] {
         self.buffered.get(self.offset..).unwrap_or(&[])

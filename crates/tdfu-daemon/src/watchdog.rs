@@ -1,0 +1,72 @@
+//! A stuck operation cannot hold the device for ever.
+//!
+//! Every USB transfer is bounded by its own timeout, so a command that is merely slow
+//! keeps calling [`beat`] (the pump does, between steps, and so does the wait for the
+//! device). A command whose thread has gone quiet for longer than the limit is parked
+//! somewhere nothing bounds, such as a kernel call on a device that has stopped
+//! answering, and a thread parked there cannot be cancelled from outside.
+//!
+//! The only way left to free the device is the process, so [`spawn`] ends it with a
+//! non-zero status and the service manager starts it again. That is what the operator
+//! used to do by hand.
+
+use core::time::Duration;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use crate::commands::state::Gate;
+
+/// The exit status of a daemon that ended itself because an operation stalled.
+pub const STALLED_EXIT: i32 = 75;
+
+/// How long an operation may go without a [`beat`] before the daemon ends itself.
+///
+/// Above the longest single bounded wait the commands make (a whole-chip erase is one
+/// control transfer of up to a minute), below the point at which a person would have
+/// restarted the service anyway.
+pub const STALL_LIMIT: Duration = Duration::from_secs(300);
+
+/// How often the watchdog looks.
+const POLL: Duration = Duration::from_secs(5);
+
+static START: OnceLock<Instant> = OnceLock::new();
+static LAST: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Note that the operation in flight is alive.
+pub fn beat() {
+    LAST.store(now_ms(), Ordering::Relaxed);
+}
+
+/// How long since the last [`beat`].
+#[must_use]
+pub fn quiet_for() -> Duration {
+    Duration::from_millis(now_ms().saturating_sub(LAST.load(Ordering::Relaxed)))
+}
+
+/// Watch `gate` from a thread of its own: when a command has held the device for `limit`
+/// with no [`beat`] in that time, log it and end the process.
+///
+/// # Errors
+/// The OS refusing to start the thread.
+pub fn spawn(gate: std::sync::Arc<Gate>, limit: Duration) -> std::io::Result<()> {
+    beat();
+    std::thread::Builder::new()
+        .name("watchdog".to_owned())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(POLL);
+                let Some(holder) = gate.holder() else { continue };
+                if holder.age > limit && quiet_for() > limit {
+                    tracing::error!(%holder, ?limit, "the operation has stalled; ending the daemon so the service restarts it");
+                    eprintln!("dfu-remote: {holder} made no progress for {limit:?}; exiting");
+                    std::process::exit(STALLED_EXIT);
+                }
+            }
+        })
+        .map(drop)
+}

@@ -9,18 +9,15 @@ use core::net::SocketAddr;
 
 use tokio::net::{TcpListener, TcpSocket};
 
-/// The backlog, which is the C's (`dfu-remote/main.c:1108`, `listen(fd, 1)`).
+/// The backlog.
 ///
-/// **Kept, and what it costs is measured.** `ss -ltn` shows `Send-Q 1`; with
-/// one connection served and two queued, the third, fourth and fifth `connect()` calls
-/// all *time out* rather than being refused, because Linux drops the SYN with no RST and
-/// retries to `ETIMEDOUT` with no diagnostic anywhere. Raising it to tokio's 1024 would
-/// not change "one client at a time" (the serial accept loop is the limiter), only turn a
-/// dropped SYN into a queued wait, so it has real merit; it is a **protocol change** and
-/// belongs in a commit of its own, not here. Either way a queued client's
-/// wait is bounded by no daemon deadline (a 16 MiB flash is around 90 s), and a browser's
-/// speculative pre-connect can occupy the served slot for the whole handshake deadline.
-const BACKLOG: u32 = 1;
+/// The C's was 1 (`dfu-remote/main.c:1108`, `listen(fd, 1)`), which with a daemon that
+/// served one client to completion meant that two clients queued behind a busy one were
+/// all the kernel would hold: the third `connect()` had its SYN dropped with no RST and
+/// retried to `ETIMEDOUT`, and `ss` showed `Recv-Q 2, Send-Q 1` with nothing answering.
+/// Every connection is now accepted at once and served on its own thread, so the queue
+/// only has to ride out a burst of arrivals.
+const BACKLOG: u32 = 128;
 
 /// Why there is no listening socket.
 #[derive(Debug, thiserror::Error)]

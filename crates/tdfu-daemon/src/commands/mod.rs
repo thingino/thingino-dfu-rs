@@ -115,6 +115,23 @@ pub trait Wire {
     /// [`DaemonError`] short of the announced length, or when the connection failed.
     async fn end_reply(&mut self) -> Result<(), DaemonError>;
 
+    /// Who is on the other end, for the daemon's own log and for "busy" answers.
+    fn peer_label(&self) -> String {
+        String::new()
+    }
+
+    /// Called between the steps of a long operation and while waiting for the device:
+    /// notes that the operation is alive ([`crate::watchdog::beat`]) and fails once the
+    /// client has gone, so a command nobody is waiting for stops instead of holding the
+    /// device.
+    ///
+    /// # Errors
+    /// [`DaemonError::Io`] with `ConnectionAborted` when the peer has closed.
+    fn vigil(&mut self) -> Result<(), DaemonError> {
+        crate::watchdog::beat();
+        Ok(())
+    }
+
     /// The time the pace of progress frames is measured in
     /// ([`report::pump`]'s cap on byte counts). A test double holds it still.
     fn now(&self) -> std::time::Instant {
@@ -178,7 +195,15 @@ where
     C: Sleeper,
 {
     let reply = match Request::decode(cmd, payload) {
-        Ok(request) => run(conn, state, request).await?,
+        Ok(request) => match admit(conn, state, cmd).await? {
+            Admission::Run(permit) => {
+                let reply = run(conn, state, request).await?;
+                drop(permit);
+                reply
+            }
+            Admission::ListOnly => discover::list_only(state).await?,
+            Admission::Refused(reply) => reply,
+        },
         // The decoder's wording is the C daemon's own for the same refusal
         // (`dfu-remote/main.c:359` … `:627`). `wire_message` answers `None` only for
         // failures the peer must not be told — of which the one reachable from a
@@ -223,8 +248,18 @@ where
     C: Sleeper,
 {
     let reply = match cmd {
-        Command::Write => write::streamed(conn, state, len).await?,
-        Command::Bootstrap => bootstrap::streamed(conn, state, len).await?,
+        Command::Write | Command::Bootstrap => match admit(conn, state, cmd).await? {
+            Admission::Run(permit) => {
+                let reply = if cmd == Command::Write {
+                    write::streamed(conn, state, len).await?
+                } else {
+                    bootstrap::streamed(conn, state, len).await?
+                };
+                drop(permit);
+                reply
+            }
+            Admission::ListOnly | Admission::Refused(_) => Reply::Error(busy_message(state)),
+        },
         _ => Reply::Error("payload too large".to_owned()),
     };
     debug_assert_eq!(
@@ -233,6 +268,64 @@ where
         "a command left the daemon busy; see commands::state::Busy"
     );
     respond(conn, reply).await
+}
+
+/// What may happen to a command before it runs.
+enum Admission {
+    /// Run it; the permit, when there is one, keeps the device until it ends.
+    Run(Option<state::Permit>),
+    /// A `DISCOVER` while another command has the device: answer from the bus listing
+    /// alone, touching no device.
+    ListOnly,
+    /// Another command kept the device for the whole of [`DaemonState::queue_wait`].
+    Refused(Reply),
+}
+
+/// How often a command waiting for the device looks again.
+const GATE_POLL: core::time::Duration = core::time::Duration::from_millis(25);
+
+/// The answer to a command that could not have the device.
+fn busy_message<B, C>(state: &DaemonState<B, C>) -> String {
+    state.holder().map_or_else(
+        || "busy".to_owned(),
+        |holder| format!("busy: {holder}; try again when it has finished"),
+    )
+}
+
+/// One command at a time may use the device. Everything that does not use it is not
+/// asked to wait.
+///
+/// `STATUS`, `CANCEL` and `INFO` never touch a device. A `DISCOVER` that finds the
+/// device taken lists the bus without opening anything, so `-l` is answered at once
+/// however long another client's transfer runs. Everything else queues for
+/// [`DaemonState::queue_wait`] and is then told who has the device, looking at the
+/// client between tries so one that has gone does not keep its place.
+async fn admit<W, B, C>(conn: &mut W, state: &DaemonState<B, C>, cmd: Command) -> Result<Admission, DaemonError>
+where
+    W: Wire,
+{
+    if matches!(cmd, Command::Status | Command::Cancel | Command::Info | Command::Debug) {
+        return Ok(Admission::Run(None));
+    }
+    let peer = conn.peer_label();
+    let deadline = std::time::Instant::now() + state.queue_wait;
+    loop {
+        match state.try_gate(cmd, &peer) {
+            Ok(permit) => return Ok(Admission::Run(Some(permit))),
+            Err(holder) if cmd == Command::Discover => {
+                tracing::debug!(%holder, "listing without the device");
+                return Ok(Admission::ListOnly);
+            }
+            Err(holder) => {
+                if std::time::Instant::now() >= deadline {
+                    tracing::warn!(?cmd, %holder, "refusing: the device stayed busy");
+                    return Ok(Admission::Refused(Reply::Error(busy_message(state))));
+                }
+            }
+        }
+        conn.vigil()?;
+        tokio::time::sleep(GATE_POLL).await;
+    }
 }
 
 /// A streamed request that turned out small enough to hold after all: `head` is what

@@ -113,7 +113,7 @@ where
     let _busy = state.busy(Activity::Reading);
 
     let target = match state.row(index) {
-        Ok(row) => Target::of_row(index, row),
+        Ok(row) => Target::of_row(index, &row),
         Err(error) => return Ok(Reply::failed("read", &error)),
     };
     // The queue is opened before the wait so the probe's recovery note (a wedged gadget a

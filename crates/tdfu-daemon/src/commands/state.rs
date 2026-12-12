@@ -26,14 +26,21 @@
 //! * the write's three temp-file guards, `:549`, `:555` and `:559`, and its own
 //!   `usb_manager_init` guard, `:567`, all four of them set at `:537`.
 
-use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use tdfu_core::Error;
 use tdfu_core::model::{Stage, Variant};
+use tdfu_proto::Command;
 use tdfu_usb::DeviceDescriptors;
+
+/// A lock that a panicking holder cannot make unusable: the data behind every one of
+/// these is plain and valid at each statement boundary.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The six strings `CMD_STATUS` can answer with.
 ///
@@ -88,14 +95,33 @@ impl core::fmt::Display for Activity {
 /// (see [`Busy::switch`], which is how a write becomes a verify).
 #[derive(Debug)]
 pub struct Busy {
-    slot: Rc<Cell<Activity>>,
+    slot: Arc<Mutex<Slot>>,
+}
+
+/// What the activity cell holds: the activity and when it began.
+#[derive(Debug, Clone, Copy)]
+struct Slot {
+    activity: Activity,
+    since: Instant,
+}
+
+impl Slot {
+    fn idle() -> Self {
+        Self {
+            activity: Activity::Idle,
+            since: Instant::now(),
+        }
+    }
 }
 
 impl Busy {
     /// Claim `activity` until this value is dropped.
-    fn claim(slot: &Rc<Cell<Activity>>, activity: Activity) -> Self {
-        slot.set(activity);
-        Self { slot: Rc::clone(slot) }
+    fn claim(slot: &Arc<Mutex<Slot>>, activity: Activity) -> Self {
+        *locked(slot) = Slot {
+            activity,
+            since: Instant::now(),
+        };
+        Self { slot: Arc::clone(slot) }
     }
 
     /// Move to another activity without ever passing through `idle`.
@@ -105,19 +131,19 @@ impl Busy {
     /// (`dfu-remote/main.c:578`). Going through `idle` between them would let a
     /// `CMD_STATUS` on another connection see an idle daemon mid-write.
     pub fn switch(&self, activity: Activity) {
-        self.slot.set(activity);
+        locked(&self.slot).activity = activity;
     }
 
     /// What is being held right now.
     #[must_use]
     pub fn activity(&self) -> Activity {
-        self.slot.get()
+        locked(&self.slot).activity
     }
 }
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        self.slot.set(Activity::Idle);
+        *locked(&self.slot) = Slot::idle();
     }
 }
 
@@ -126,13 +152,13 @@ impl Drop for Busy {
 /// Read-only by construction: it can observe [`Activity`] but never set one, so it
 /// cannot become a second way to leave the state behind.
 #[derive(Debug, Clone)]
-pub struct ActivityWatch(Rc<Cell<Activity>>);
+pub struct ActivityWatch(Arc<Mutex<Slot>>);
 
 impl ActivityWatch {
     /// What the daemon is doing.
     #[must_use]
     pub fn get(&self) -> Activity {
-        self.0.get()
+        locked(&self.0).activity
     }
 }
 
@@ -449,6 +475,156 @@ impl VariantCache {
     }
 }
 
+/// A [`DaemonState`] without its backend and clock: the configuration and the memory
+/// every connection's thread shares. See [`DaemonState::seed`].
+#[derive(Debug, Clone)]
+pub struct Seed {
+    firmware_dir: PathBuf,
+    staging_dir: PathBuf,
+    window: Window,
+    stream_above: Option<u32>,
+    read_staging: ReadStaging,
+    variants: SharedVariants,
+    queue_wait: Duration,
+    listing: Arc<Mutex<Option<Listing>>>,
+    activity: Arc<Mutex<Slot>>,
+    cancel: Arc<AtomicBool>,
+    gate: Arc<Gate>,
+}
+
+impl Seed {
+    /// A state on this thread's own `backend` and `clock`, sharing everything else.
+    #[must_use]
+    pub fn state<B, C>(&self, backend: B, clock: C) -> DaemonState<B, C> {
+        DaemonState {
+            backend,
+            clock,
+            firmware_dir: self.firmware_dir.clone(),
+            staging_dir: self.staging_dir.clone(),
+            window: self.window,
+            stream_above: self.stream_above,
+            read_staging: self.read_staging,
+            variants: self.variants.clone(),
+            queue_wait: self.queue_wait,
+            listing: Arc::clone(&self.listing),
+            activity: Arc::clone(&self.activity),
+            cancel: Arc::clone(&self.cancel),
+            gate: Arc::clone(&self.gate),
+        }
+    }
+}
+
+/// How long a command waits for the device before it is answered "busy".
+///
+/// Short on purpose: a client that is told so can retry or give up, where one parked
+/// behind a 90 s flash write looks exactly like a wedged daemon.
+pub const QUEUE_WAIT: Duration = Duration::from_secs(30);
+
+/// [`VariantCache`] behind a lock, so every connection's thread sees the same memory.
+#[derive(Debug, Clone, Default)]
+pub struct SharedVariants(Arc<Mutex<VariantCache>>);
+
+impl SharedVariants {
+    /// See [`VariantCache::put`].
+    pub fn put(&self, port: &Port, identity: Identity, expect_gadget: bool, variant: Variant) {
+        locked(&self.0).put(port, identity, expect_gadget, variant);
+    }
+
+    /// See [`VariantCache::expect_gadget`].
+    #[must_use]
+    pub fn expect_gadget(&self, port: &Port, identity: Identity) -> bool {
+        locked(&self.0).expect_gadget(port, identity)
+    }
+
+    /// See [`VariantCache::get`].
+    #[must_use]
+    pub fn get(&self, port: &Port, identity: Identity, is_gadget: bool) -> Option<Variant> {
+        locked(&self.0).get(port, identity, is_gadget)
+    }
+
+    /// How many ports are remembered.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        locked(&self.0).len()
+    }
+
+    /// Is nothing remembered?
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        locked(&self.0).is_empty()
+    }
+}
+
+/// Who has the device: the command, who sent it and when it began.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    /// The command in flight.
+    pub command: Command,
+    /// The client's address, or `""` when the transport cannot say.
+    pub peer: String,
+    /// How long ago it took the device.
+    pub age: Duration,
+}
+
+impl core::fmt::Display for Holder {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:?}", self.command)?;
+        if !self.peer.is_empty() {
+            write!(f, " from {}", self.peer)?;
+        }
+        write!(f, " for {}s", self.age.as_secs())
+    }
+}
+
+/// The one command at a time that may use the USB bus.
+///
+/// Connections run on their own threads, so this is what keeps two clients from driving
+/// the same bootrom. Everything that does not touch a device (`STATUS`, `INFO`, a
+/// `DISCOVER` that only lists) never takes it, which is why those answer while a
+/// transfer runs.
+#[derive(Debug, Default)]
+pub struct Gate {
+    held: Mutex<Option<(Command, String, Instant)>>,
+}
+
+impl Gate {
+    fn try_acquire(this: &Arc<Self>, command: Command, peer: &str) -> Result<Permit, Holder> {
+        let mut held = locked(&this.held);
+        if let Some((command, peer, since)) = held.as_ref() {
+            return Err(Holder {
+                command: *command,
+                peer: peer.clone(),
+                age: since.elapsed(),
+            });
+        }
+        *held = Some((command, peer.to_owned(), Instant::now()));
+        crate::watchdog::beat();
+        Ok(Permit { gate: Arc::clone(this) })
+    }
+
+    /// Who holds the device, if anyone.
+    #[must_use]
+    pub fn holder(&self) -> Option<Holder> {
+        locked(&self.held).as_ref().map(|(command, peer, since)| Holder {
+            command: *command,
+            peer: peer.clone(),
+            age: since.elapsed(),
+        })
+    }
+}
+
+/// The device, held. Dropping it, by any path out of the command, frees it.
+#[derive(Debug)]
+pub struct Permit {
+    gate: Arc<Gate>,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        *locked(&self.gate.held) = None;
+    }
+}
+
 /// The post-bootstrap re-enumeration window.
 ///
 /// 120 probes at 250 ms. The local CLI's `--wait` waits for ever; a daemon cannot block
@@ -543,12 +719,16 @@ pub struct DaemonState<B, C> {
     /// How `READ` learns the length of what it is about to send.
     pub read_staging: ReadStaging,
     /// The port → SoC memory.
-    pub variants: VariantCache,
+    pub variants: SharedVariants,
+    /// How long a command that needs the device waits for another client's command to
+    /// finish before it is answered "busy".
+    pub queue_wait: Duration,
     /// The listing the last `DISCOVER` answered with, which is what every `idx` on the
     /// wire is a position in. `None` until a client has asked for one.
-    listing: Option<Listing>,
-    activity: Rc<Cell<Activity>>,
-    cancel: Rc<Cell<bool>>,
+    listing: Arc<Mutex<Option<Listing>>>,
+    activity: Arc<Mutex<Slot>>,
+    cancel: Arc<AtomicBool>,
+    gate: Arc<Gate>,
 }
 
 impl<B, C> DaemonState<B, C> {
@@ -562,19 +742,72 @@ impl<B, C> DaemonState<B, C> {
             window: Window::default(),
             stream_above: None,
             read_staging: ReadStaging::File,
-            variants: VariantCache::new(),
-            listing: None,
-            activity: Rc::new(Cell::new(Activity::Idle)),
-            cancel: Rc::new(Cell::new(false)),
+            variants: SharedVariants::default(),
+            queue_wait: QUEUE_WAIT,
+            listing: Arc::new(Mutex::new(None)),
+            activity: Arc::new(Mutex::new(Slot::idle())),
+            cancel: Arc::new(AtomicBool::new(false)),
+            gate: Arc::new(Gate::default()),
         }
+    }
+
+    /// What a connection's thread needs to build a state of its own that shares this
+    /// one's memory.
+    ///
+    /// The daemon serves each connection on its own thread, because a USB transfer
+    /// parks the thread that makes it and one thread for everyone would stop answering
+    /// `DISCOVER` and `STATUS` for as long as any client's transfer ran. The backend and
+    /// the clock are not shared: each thread opens its own.
+    #[must_use]
+    pub fn seed(&self) -> Seed {
+        Seed {
+            firmware_dir: self.firmware_dir.clone(),
+            staging_dir: self.staging_dir.clone(),
+            window: self.window,
+            stream_above: self.stream_above,
+            read_staging: self.read_staging,
+            variants: self.variants.clone(),
+            queue_wait: self.queue_wait,
+            listing: Arc::clone(&self.listing),
+            activity: Arc::clone(&self.activity),
+            cancel: Arc::clone(&self.cancel),
+            gate: Arc::clone(&self.gate),
+        }
+    }
+
+    /// Wait this long, rather than [`QUEUE_WAIT`], for the device.
+    #[must_use]
+    pub const fn with_queue_wait(mut self, wait: Duration) -> Self {
+        self.queue_wait = wait;
+        self
+    }
+
+    /// The gate, for the watchdog thread to look at.
+    #[must_use]
+    pub fn gate(&self) -> Arc<Gate> {
+        Arc::clone(&self.gate)
+    }
+
+    /// Who holds the device right now and for what, or `None` when nobody does.
+    #[must_use]
+    pub fn holder(&self) -> Option<Holder> {
+        self.gate.holder()
+    }
+
+    /// Take the device for `command`, or learn who has it.
+    ///
+    /// # Errors
+    /// The [`Holder`] of the device when another command has it.
+    pub fn try_gate(&self, command: Command, peer: &str) -> Result<Permit, Holder> {
+        Gate::try_acquire(&self.gate, command, peer)
     }
 
     /// Keep `rows` as the frame of reference every later `idx` is resolved against.
     ///
     /// `CMD_DISCOVER` calls this with the rows it just answered with, so the numbers the
     /// client is looking at and the numbers the daemon resolves are the same numbers.
-    pub fn remember_listing(&mut self, rows: Vec<Row>) {
-        self.listing = Some(Listing::new(rows));
+    pub fn remember_listing(&self, rows: Vec<Row>) {
+        *locked(&self.listing) = Some(Listing::new(rows));
     }
 
     /// Drop the frame of reference; a client then has to run `DISCOVER` again before it
@@ -583,8 +816,8 @@ impl<B, C> DaemonState<B, C> {
     /// One client's listing is not another's: the indexes in it were answered to the
     /// client that asked, and a client that has not run `DISCOVER` has no device
     /// numbering of its own to be held to.
-    pub fn forget_listing(&mut self) {
-        self.listing = None;
+    pub fn forget_listing(&self) {
+        *locked(&self.listing) = None;
     }
 
     /// The row `index` names in the last listing.
@@ -594,13 +827,14 @@ impl<B, C> DaemonState<B, C> {
     /// when the listing was shorter than `index`. Both are parameter faults in the
     /// request and neither touches the bus: the client is naming a device by a number
     /// that means nothing here, and the fix in both cases is to run `DISCOVER`.
-    pub fn row(&self, index: u8) -> Result<&Row, Error> {
-        let Some(listing) = self.listing.as_ref() else {
+    pub fn row(&self, index: u8) -> Result<Row, Error> {
+        let guard = locked(&self.listing);
+        let Some(listing) = guard.as_ref() else {
             return Err(Error::Invalid(format!(
                 "device {index}: no device list has been requested yet; run DISCOVER first"
             )));
         };
-        listing.row(index).ok_or_else(|| {
+        listing.row(index).cloned().ok_or_else(|| {
             Error::Invalid(match listing.len() {
                 0 => "no Ingenic devices were found by the last DISCOVER".to_owned(),
                 1 => format!("device {index}: the last DISCOVER found 1 Ingenic device, index 0"),
@@ -614,8 +848,8 @@ impl<B, C> DaemonState<B, C> {
 
     /// Record that a bootstrap ran against `index`, so the device at that row's port is
     /// expected back as a DFU gadget with a new device number.
-    pub fn expect_gadget_at(&mut self, index: u8) {
-        if let Some(listing) = self.listing.as_mut() {
+    pub fn expect_gadget_at(&self, index: u8) {
+        if let Some(listing) = locked(&self.listing).as_mut() {
             listing.expect_gadget_at(index);
         }
     }
@@ -652,7 +886,14 @@ impl<B, C> DaemonState<B, C> {
     /// What `CMD_STATUS` answers right now.
     #[must_use]
     pub fn activity(&self) -> Activity {
-        self.activity.get()
+        locked(&self.activity).activity
+    }
+
+    /// How long the current activity has been going, `None` while idle.
+    #[must_use]
+    pub fn activity_age(&self) -> Option<Duration> {
+        let slot = *locked(&self.activity);
+        (slot.activity != Activity::Idle).then(|| slot.since.elapsed())
     }
 
     /// A read-only handle on the state that outlives a borrow of the daemon.
@@ -665,7 +906,7 @@ impl<B, C> DaemonState<B, C> {
     /// state could not stick and no way to watch it.
     #[must_use]
     pub fn watch(&self) -> ActivityWatch {
-        ActivityWatch(Rc::clone(&self.activity))
+        ActivityWatch(Arc::clone(&self.activity))
     }
 
     /// Claim an activity for the duration of an operation. See [`Busy`].
@@ -688,19 +929,19 @@ impl<B, C> DaemonState<B, C> {
     /// were closed is what an audit caught an earlier implementation doing next to the
     /// two bugs those docs sat beside.
     pub fn cancel(&self) {
-        self.cancel.set(true);
+        self.cancel.store(true, Ordering::SeqCst);
     }
 
     /// Has a cancel arrived since the current operation started?
     #[must_use]
     pub fn cancelled(&self) -> bool {
-        self.cancel.get()
+        self.cancel.load(Ordering::SeqCst)
     }
 
     /// Clear the cancel flag, which every operation does before it starts — the same
     /// four places the C clears `g_cancel` (`main.c:409`, `:509`, `:538`, `:657`).
     pub fn arm(&self) {
-        self.cancel.set(false);
+        self.cancel.store(false, Ordering::SeqCst);
     }
 
     /// Where a variant's loaders live.
@@ -939,7 +1180,7 @@ mod tests {
     /// given, and a command that arrives before any `DISCOVER` has nothing to name.
     #[test]
     fn an_index_names_a_row_of_the_last_listing() -> Result<(), Box<dyn std::error::Error>> {
-        let mut state = state();
+        let state = state();
         let Err(Error::Invalid(unasked)) = state.row(0) else {
             return Err("a command before any DISCOVER must be refused".into());
         };
@@ -960,8 +1201,8 @@ mod tests {
             },
         ];
         state.remember_listing(rows.clone());
-        assert_eq!(state.row(0)?, &rows[0]);
-        assert_eq!(state.row(1)?, &rows[1]);
+        assert_eq!(state.row(0)?, rows[0]);
+        assert_eq!(state.row(1)?, rows[1]);
         let Err(Error::Invalid(past_the_end)) = state.row(2) else {
             return Err("an index past the listing must be refused".into());
         };
@@ -1026,5 +1267,49 @@ mod tests {
         assert!(state.cancelled());
         state.arm();
         assert!(!state.cancelled(), "every operation clears it before it starts");
+    }
+
+    /// One command at a time has the device, a second is told who, and the device is free
+    /// again however the first ended.
+    #[test]
+    fn the_gate_admits_one_and_names_it() {
+        use tdfu_proto::Command;
+        let state = state();
+        assert!(state.holder().is_none());
+        let permit = state.try_gate(Command::Write, "10.0.0.2:5").ok();
+        assert!(permit.is_some());
+        let second = state.try_gate(Command::Read, "10.0.0.3:6");
+        let holder = second.as_ref().err().cloned().unwrap_or_else(|| super::Holder {
+            command: Command::Cancel,
+            peer: "the second command got the device".to_owned(),
+            age: Duration::ZERO,
+        });
+        assert_eq!(holder.command, Command::Write);
+        assert!(holder.to_string().starts_with("Write from 10.0.0.2:5 for "), "{holder}");
+        drop(permit);
+        assert!(state.try_gate(Command::Read, "10.0.0.3:6").is_ok());
+    }
+
+    /// A connection's thread builds its state from the seed, and what one remembers the
+    /// others see: the listing, the port memory, the activity and the gate.
+    #[test]
+    fn a_seeded_state_shares_the_memory() {
+        use tdfu_proto::Command;
+        let one = state();
+        let two = one.seed().state((), ());
+        one.remember_listing(vec![Row {
+            port: port(1, &[4, 3]),
+            identity: ident(7),
+            stage: Some(Stage::Gadget),
+            expect_gadget: false,
+        }]);
+        assert!(two.row(0).is_ok(), "the listing is shared");
+        let busy = one.busy(Activity::Reading);
+        assert_eq!(two.activity(), Activity::Reading);
+        assert!(two.activity_age().is_some());
+        drop(busy);
+        assert_eq!(two.activity(), Activity::Idle);
+        let _permit = one.try_gate(Command::Read, "");
+        assert!(two.holder().is_some(), "the gate is shared");
     }
 }

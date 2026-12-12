@@ -599,6 +599,16 @@ impl Conn {
         }
     }
 
+    /// Has the peer closed or reset the connection? Never waits.
+    #[must_use]
+    pub fn peer_closed(&self) -> bool {
+        match self {
+            Self::Raw(raw) => raw.peer_closed(),
+            Self::Ws(ws) => ws.peer_closed(),
+            Self::Http(http) => http.peer_closed(),
+        }
+    }
+
     /// The deadlines in force.
     #[must_use]
     pub const fn timeouts(&self) -> Timeouts {

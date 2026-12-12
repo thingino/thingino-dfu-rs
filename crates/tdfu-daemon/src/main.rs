@@ -26,7 +26,8 @@ use tdfu_daemon::TokioClock;
 use tdfu_daemon::commands::state::DaemonState;
 use tdfu_daemon::listen::bind;
 use tdfu_daemon::logging;
-use tdfu_daemon::serve::{Signals, say, serve};
+use tdfu_daemon::serve::{Signals, say};
+use tdfu_daemon::threaded::serve_threaded;
 use tdfu_daemon::transport::{Options, Parsed};
 use tdfu_usb::native::NativeBackend;
 
@@ -61,8 +62,8 @@ fn main() -> ExitCode {
     };
     logging::init(options.debug);
 
-    // Decision D1: the core is `?Send` and the daemon serves one client at a time, so
-    // one thread is the whole runtime.
+    // The accept loop is one current-thread runtime; each connection gets a thread and a
+    // runtime of its own (`threaded`), because a USB transfer parks its thread.
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -96,19 +97,31 @@ async fn run(options: Options) -> ExitCode {
         say(&line);
     }
 
-    let auth = options.auth();
-    let origins = options.origins();
-    let mut state = DaemonState::new(NativeBackend, TokioClock, options.firmware_dir.clone());
-    serve(
+    let auth = std::sync::Arc::new(options.auth());
+    let origins = std::sync::Arc::new(options.origins());
+    let state = DaemonState::new(NativeBackend, TokioClock, options.firmware_dir.clone());
+    if let Err(error) = tdfu_daemon::watchdog::spawn(state.gate(), tdfu_daemon::watchdog::STALL_LIMIT) {
+        eprintln!("dfu-remote: cannot start the watchdog: {error}");
+        return ExitCode::FAILURE;
+    }
+    let seed = std::sync::Arc::new(state.seed());
+    let make = std::sync::Arc::new(|| (NativeBackend, TokioClock));
+    let left = serve_threaded(
         listener,
-        &auth,
+        auth,
         options.timeouts,
-        &origins,
-        &mut state,
+        origins,
+        seed,
+        make,
+        std::sync::Arc::default(),
         Interrupts::open(),
     )
     .await;
     say("dfu-remote: shutting down");
+    if left > 0 {
+        // A command that will not stop is not waited for: leaving is the point of a signal.
+        std::process::exit(1);
+    }
     ExitCode::SUCCESS
 }
 

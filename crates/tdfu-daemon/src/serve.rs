@@ -103,7 +103,37 @@ impl Wire for Conn {
     async fn end_reply(&mut self) -> Result<(), DaemonError> {
         Conn::end_reply(self).await
     }
+
+    fn peer_label(&self) -> String {
+        self.peer().map_or_else(String::new, |peer| peer.to_string())
+    }
+
+    fn vigil(&mut self) -> Result<(), DaemonError> {
+        crate::watchdog::beat();
+        // A syscall per poll of a transfer loop is waste: twice a second is plenty to
+        // notice a client that has gone.
+        thread_local! {
+            static CHECKED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+        }
+        let due = CHECKED.with(|last| {
+            let due = last.get().is_none_or(|at| at.elapsed() >= PEER_CHECK);
+            if due {
+                last.set(Some(std::time::Instant::now()));
+            }
+            due
+        });
+        if due && self.peer_closed() {
+            return Err(DaemonError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "the client closed the connection",
+            )));
+        }
+        Ok(())
+    }
 }
+
+/// How often a running command looks at its client's socket.
+const PEER_CHECK: Duration = Duration::from_millis(500);
 
 /// How long a failed `accept` rests before the next, so a host out of file
 /// descriptors is a slow daemon rather than a busy loop of warnings.

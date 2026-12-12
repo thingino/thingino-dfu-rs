@@ -83,6 +83,32 @@ where
     B: LocalUsbBackend,
     C: Sleeper,
 {
+    list(state, true).await
+}
+
+/// The device list **without opening a device**, for a `DISCOVER` that arrives while
+/// another command has the device.
+///
+/// Detection reads registers from a bootrom, and a bootrom that another client is
+/// uploading to must not be touched, so a bootrom whose SoC was not remembered from an
+/// earlier detection is `unknown` here and nothing else about the answer differs. The
+/// listing is kept for later indexes exactly as [`handle`]'s is.
+///
+/// # Errors
+/// As [`handle`].
+pub async fn list_only<B, C>(state: &mut DaemonState<B, C>) -> Result<Reply, DaemonError>
+where
+    B: LocalUsbBackend,
+    C: Sleeper,
+{
+    list(state, false).await
+}
+
+async fn list<B, C>(state: &mut DaemonState<B, C>, probe: bool) -> Result<Reply, DaemonError>
+where
+    B: LocalUsbBackend,
+    C: Sleeper,
+{
     let listing = match state.backend.list().await {
         Ok(listing) => listing,
         Err(error) => {
@@ -99,7 +125,8 @@ where
         let port = Port::of(descriptors);
         let identity = Identity::of(descriptors);
         let variant = match kind {
-            Some(Stage::Bootrom) => detect(state, &device.id, &port, identity).await,
+            Some(Stage::Bootrom) if probe => detect(state, &device.id, &port, identity).await,
+            Some(Stage::Bootrom) => state.variants.get(&port, identity, false),
             // A gadget is past the bootrom and cannot be re-probed for its SoC, so the
             // only honest answer is what was detected on **this** device on this bus and
             // port before it was bootstrapped, or nothing.
