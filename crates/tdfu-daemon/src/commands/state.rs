@@ -517,8 +517,9 @@ impl Seed {
 /// How long a command waits for the device before it is answered "busy".
 ///
 /// Short on purpose: a client that is told so can retry or give up, where one parked
-/// behind a 90 s flash write looks exactly like a wedged daemon.
-pub const QUEUE_WAIT: Duration = Duration::from_secs(30);
+/// behind a 90 s flash write looks exactly like a wedged daemon. Under the 30 s the CLI
+/// allows for a first answer, so the client reads "busy" and not a timeout.
+pub const QUEUE_WAIT: Duration = Duration::from_secs(20);
 
 /// [`VariantCache`] behind a lock, so every connection's thread sees the same memory.
 #[derive(Debug, Clone, Default)]

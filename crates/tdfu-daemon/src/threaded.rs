@@ -184,6 +184,7 @@ mod tests {
     use std::time::Instant;
 
     use tdfu_proto::{Command, HEADER_LEN, Request, RequestHeader, ResponseHeader, Status};
+    use tdfu_usb::{Discovered, LocalUsbBackend, UsbError};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -235,6 +236,75 @@ mod tests {
         stream.write_all(&frame(request)?).await?;
         let (status, payload) = answer(stream).await?;
         Ok((status, payload, started.elapsed()))
+    }
+
+    /// A bus whose every open parks the thread for a while, as a USB transfer does.
+    struct Parking(FakeBackend);
+
+    impl LocalUsbBackend for Parking {
+        type Transport = <FakeBackend as LocalUsbBackend>::Transport;
+        type DeviceId = <FakeBackend as LocalUsbBackend>::DeviceId;
+
+        async fn list(&self) -> Result<Vec<Discovered<Self::DeviceId>>, UsbError> {
+            self.0.list().await
+        }
+
+        async fn open(&self, id: &Self::DeviceId) -> Result<Self::Transport, UsbError> {
+            std::thread::sleep(PARKED);
+            self.0.open(id).await
+        }
+    }
+
+    const PARKED: Duration = Duration::from_millis(1500);
+
+    /// The first of the bench failures, with the cause in it: a client's command that
+    /// parks its thread for 1.5 s (as every USB transfer does) does not stop another
+    /// client's `STATUS` or `DISCOVER` being answered, which is what a daemon with one
+    /// thread for everyone could not do.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_parked_transfer_does_not_stop_a_listing() -> TestResult {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let seed = Arc::new(DaemonState::new((), TokioClock, "firmware").seed());
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = serve_threaded(
+            listener,
+            Arc::new(Auth::open()),
+            Timeouts::DEFAULT,
+            Arc::new(Origins::SHIPPED),
+            seed,
+            Arc::new(|| (Parking(FakeBackend::new(vec![FakeBackend::gadget()])), TokioClock)),
+            Arc::new(AtomicUsize::new(0)),
+            Flag(Arc::clone(&stop)),
+        );
+        let client = async {
+            let mut busy = TcpStream::connect(address).await?;
+            let (status, ..) = ask(&mut busy, &Request::Discover).await?;
+            assert_eq!(status, Status::Ok);
+            busy.write_all(&frame(&Request::Reboot { index: 0 })?).await?;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let mut other = TcpStream::connect(address).await?;
+            for _ in 0..3 {
+                let (status, _, took) = ask(&mut other, &Request::Discover).await?;
+                assert_eq!(status, Status::Ok);
+                assert!(
+                    took < Duration::from_millis(500),
+                    "DISCOVER took {took:?} behind a parked transfer"
+                );
+                let (status, payload, took) = ask(&mut other, &Request::Status).await?;
+                assert_eq!((status, payload.as_slice()), (Status::Ok, &b"idle"[..]));
+                assert!(took < Duration::from_millis(500), "STATUS took {took:?}");
+            }
+            let (status, ..) = answer(&mut busy).await.map(|(status, payload)| (status, payload))?;
+            assert_eq!(status, Status::Ok, "the parked reboot itself finishes");
+            stop.store(true, Ordering::SeqCst);
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let (left, outcome) = tokio::join!(server, client);
+        outcome?;
+        assert_eq!(left, 0);
+        Ok(())
     }
 
     /// The failures this daemon had: while one client's command has the device, another

@@ -27,6 +27,9 @@ pub const STALLED_EXIT: i32 = 75;
 /// restarted the service anyway.
 pub const STALL_LIMIT: Duration = Duration::from_secs(300);
 
+/// The limit for the commands that are only a few transfers long.
+const QUICK_LIMIT: Duration = Duration::from_secs(60);
+
 /// How often the watchdog looks.
 const POLL: Duration = Duration::from_secs(5);
 
@@ -54,6 +57,7 @@ pub fn quiet_for() -> Duration {
 /// # Errors
 /// The OS refusing to start the thread.
 pub fn spawn(gate: std::sync::Arc<Gate>, limit: Duration) -> std::io::Result<()> {
+    let quick = limit.min(QUICK_LIMIT);
     beat();
     std::thread::Builder::new()
         .name("watchdog".to_owned())
@@ -61,6 +65,16 @@ pub fn spawn(gate: std::sync::Arc<Gate>, limit: Duration) -> std::io::Result<()>
             loop {
                 std::thread::sleep(POLL);
                 let Some(holder) = gate.holder() else { continue };
+                // A listing or a reboot is a handful of control transfers: a minute of
+                // silence in one is a device that has stopped answering, not slow work.
+                let limit = if matches!(
+                    holder.command,
+                    tdfu_proto::Command::Discover | tdfu_proto::Command::Diag | tdfu_proto::Command::Reboot
+                ) {
+                    quick
+                } else {
+                    limit
+                };
                 if holder.age > limit && quiet_for() > limit {
                     tracing::error!(%holder, ?limit, "the operation has stalled; ending the daemon so the service restarts it");
                     eprintln!("dfu-remote: {holder} made no progress for {limit:?}; exiting");

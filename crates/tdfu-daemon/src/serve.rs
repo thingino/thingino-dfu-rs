@@ -2,7 +2,9 @@
 //!
 //! One client at a time, as the C (`dfu-remote/main.c:1108`, `listen(fd, 1)`): a
 //! connection is accepted, every request on it is dispatched, and only then is the
-//! next accepted.
+//! next accepted. This is the loop the tests drive; the binary serves every connection on
+//! its own thread instead ([`crate::threaded`]), which is why a transfer cannot stop the
+//! others being answered.
 //!
 //! # What a signal does, and why
 //!

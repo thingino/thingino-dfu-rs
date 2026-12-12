@@ -965,7 +965,7 @@ impl Client {
         if timed_out(source) {
             return RemoteError::protocol(format!(
                 "{} accepted the connection and then read nothing for {:?} while this client was sending \
-                 {doing}: the daemon serves one client at a time, so it is probably busy with another run",
+                 {doing}: it is probably wedged, or an older daemon busy with another run",
                 self.at, SEND_TIMEOUT
             ));
         }
