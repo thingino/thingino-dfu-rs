@@ -296,7 +296,7 @@ mod tests {
                 assert_eq!((status, payload.as_slice()), (Status::Ok, &b"idle"[..]));
                 assert!(took < Duration::from_millis(500), "STATUS took {took:?}");
             }
-            let (status, ..) = answer(&mut busy).await.map(|(status, payload)| (status, payload))?;
+            let (status, _) = answer(&mut busy).await?;
             assert_eq!(status, Status::Ok, "the parked reboot itself finishes");
             stop.store(true, Ordering::SeqCst);
             Ok::<_, Box<dyn std::error::Error>>(())
