@@ -1,4 +1,7 @@
-//! `CMD_DISCOVER 0x01` — the device list.
+//! `CMD_DISCOVER 0x01` and `CMD_DISCOVER_PORTS 0x0B` — the device list.
+//!
+//! `DISCOVER_PORTS` answers the same list with each entry followed by `[n u8][port x n]`,
+//! the device's USB port path, and keeps the same listing for later indexes.
 //!
 //! No request payload. The OK payload is N × 8 bytes:
 //! `[bus u8][addr u8][vendor u16 BE][product u16 BE][stage u8][variant u8]`, with no
@@ -32,7 +35,7 @@
 use tdfu_core::clock::Sleeper;
 use tdfu_core::model::{Detection, Stage, Variant};
 use tdfu_core::ops;
-use tdfu_proto::{DeviceEntry, WireVariant};
+use tdfu_proto::{DeviceEntry, PortEntry, WireVariant};
 use tdfu_usb::LocalUsbBackend;
 
 use super::Reply;
@@ -78,12 +81,12 @@ fn wire_variant(variant: Variant) -> WireVariant {
 /// Never a [`DaemonError`]: a bus that cannot be enumerated is a `RESP_ERROR` frame,
 /// not a dead connection. The signature matches the other handlers so the dispatcher
 /// reads uniformly.
-pub async fn handle<B, C>(state: &mut DaemonState<B, C>) -> Result<Reply, DaemonError>
+pub async fn handle<B, C>(state: &mut DaemonState<B, C>, ports: bool) -> Result<Reply, DaemonError>
 where
     B: LocalUsbBackend,
     C: Sleeper,
 {
-    list(state, true).await
+    list(state, true, ports).await
 }
 
 /// The device list **without opening a device**, for a `DISCOVER` that arrives while
@@ -96,15 +99,16 @@ where
 ///
 /// # Errors
 /// As [`handle`].
-pub async fn list_only<B, C>(state: &mut DaemonState<B, C>) -> Result<Reply, DaemonError>
+pub async fn list_only<B, C>(state: &mut DaemonState<B, C>, ports: bool) -> Result<Reply, DaemonError>
 where
     B: LocalUsbBackend,
     C: Sleeper,
 {
-    list(state, false).await
+    list(state, false, ports).await
 }
 
-async fn list<B, C>(state: &mut DaemonState<B, C>, probe: bool) -> Result<Reply, DaemonError>
+/// `ports` answers `DISCOVER_PORTS`: each entry is followed by the device's port path.
+async fn list<B, C>(state: &mut DaemonState<B, C>, probe: bool, ports: bool) -> Result<Reply, DaemonError>
 where
     B: LocalUsbBackend,
     C: Sleeper,
@@ -148,7 +152,18 @@ where
             stage: stage_byte(kind),
             variant: variant.map_or(WireVariant::UNKNOWN, wire_variant),
         };
-        payload.extend_from_slice(&entry.encode());
+        if ports {
+            let with_port = PortEntry {
+                entry,
+                port: descriptors.port_path.clone(),
+            };
+            match with_port.encode() {
+                Ok(bytes) => payload.extend_from_slice(&bytes),
+                Err(error) => return Ok(Reply::Error(format!("device list: {error}"))),
+            }
+        } else {
+            payload.extend_from_slice(&entry.encode());
+        }
     }
     // The listing the client is about to index into. Every later `idx` is a position in
     // **this** answer, so it is kept: without it the daemon would resolve an index
@@ -500,8 +515,47 @@ mod tests {
     #[test]
     fn discover_is_capped_like_every_other_reply() -> TestResult {
         let mut state = daemon(FakeBackend::new(vec![FakeBackend::gadget()]));
-        let reply = block_on(super::handle(&mut state))?;
+        let reply = block_on(super::handle(&mut state, false))?;
         assert!(matches!(reply, Reply::Ok(_)), "{reply:?}");
+        Ok(())
+    }
+
+    /// `DISCOVER_PORTS` is `DISCOVER` with each device's port path behind its entry, in
+    /// the same order, and it sets the same listing frame for the indexes that follow.
+    #[test]
+    fn rpc_discover_ports_carries_each_devices_port() -> TestResult {
+        let mut conn = LoopbackConn::raw();
+        let mut state = daemon(FakeBackend::new(vec![
+            FakeBackend::bootrom_at_port(2, 5, vec![1, 2, 1, 4], t23_regs()),
+            FakeBackend::gadget_at_port(2, 6, vec![1, 3]),
+        ]));
+        block_on(dispatch(&mut conn, &mut state, Command::DiscoverPorts, &[]))?;
+
+        let sent = conn.sent();
+        let [Sent::Response(status, payload)] = sent.as_slice() else {
+            return Err("one response frame".into());
+        };
+        assert_eq!(*status, Status::Ok);
+        let rows = tdfu_proto::PortEntry::decode_list(payload)?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            (rows[0].entry.bus, rows[0].entry.address, rows[0].entry.stage),
+            (2, 5, 0)
+        );
+        assert_eq!(rows[0].port, vec![1, 2, 1, 4]);
+        assert_eq!((rows[1].entry.address, rows[1].entry.stage), (6, 2));
+        assert_eq!(rows[1].port, vec![1, 3]);
+        // The legacy list for the same bus is the same entries without the ports.
+        let mut legacy = LoopbackConn::raw();
+        block_on(dispatch(&mut legacy, &mut state, Command::Discover, &[]))?;
+        let sent = legacy.sent();
+        let [Sent::Response(_, plain)] = sent.as_slice() else {
+            return Err("one response frame".into());
+        };
+        assert_eq!(
+            DeviceEntry::decode_list(plain)?,
+            rows.iter().map(|row| row.entry).collect::<Vec<_>>()
+        );
         Ok(())
     }
 }

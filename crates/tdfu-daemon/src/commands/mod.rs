@@ -201,7 +201,7 @@ where
                 drop(permit);
                 reply
             }
-            Admission::ListOnly => discover::list_only(state).await?,
+            Admission::ListOnly => discover::list_only(state, cmd == Command::DiscoverPorts).await?,
             Admission::Refused(reply) => reply,
         },
         // The decoder's wording is the C daemon's own for the same refusal
@@ -311,7 +311,7 @@ where
     loop {
         match state.try_gate(cmd, &peer) {
             Ok(permit) => return Ok(Admission::Run(Some(permit))),
-            Err(holder) if cmd == Command::Discover => {
+            Err(holder) if matches!(cmd, Command::Discover | Command::DiscoverPorts) => {
                 tracing::debug!(%holder, "listing without the device");
                 return Ok(Admission::ListOnly);
             }
@@ -363,7 +363,8 @@ where
     C: Sleeper,
 {
     match request {
-        Request::Discover => discover::handle(state).await,
+        Request::Discover => discover::handle(state, false).await,
+        Request::DiscoverPorts => discover::handle(state, true).await,
         Request::Bootstrap { index, variant, blobs } => bootstrap::handle(conn, state, index, &variant, blobs).await,
         // The wipe token written to the `erase` alt **is** the whole-chip
         // erase, routed to the grace-and-blank-check path rather than a generic

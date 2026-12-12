@@ -69,7 +69,10 @@ pub fn spawn(gate: std::sync::Arc<Gate>, limit: Duration) -> std::io::Result<()>
                 // silence in one is a device that has stopped answering, not slow work.
                 let limit = if matches!(
                     holder.command,
-                    tdfu_proto::Command::Discover | tdfu_proto::Command::Diag | tdfu_proto::Command::Reboot
+                    tdfu_proto::Command::Discover
+                        | tdfu_proto::Command::DiscoverPorts
+                        | tdfu_proto::Command::Diag
+                        | tdfu_proto::Command::Reboot
                 ) {
                     quick
                 } else {

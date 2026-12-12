@@ -27,6 +27,8 @@ pub enum Request {
     Debug,
     /// Ask what the daemon is. Header-only.
     Info,
+    /// [`Request::Discover`] with the USB port path of every device. No payload.
+    DiscoverPorts,
     /// Bring the device at `index` up as a gadget.
     Bootstrap {
         /// Device index from the last `DISCOVER`.
@@ -92,6 +94,7 @@ impl Request {
             Self::Discover => Command::Discover,
             Self::Debug => Command::Debug,
             Self::Info => Command::Info,
+            Self::DiscoverPorts => Command::DiscoverPorts,
             Self::Bootstrap { .. } => Command::Bootstrap,
             Self::Write { .. } => Command::Write,
             Self::Read { .. } => Command::Read,
@@ -120,7 +123,7 @@ impl Request {
     pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
         let mut out = Vec::new();
         match self {
-            Self::Discover | Self::Status | Self::Cancel | Self::Debug | Self::Info => {}
+            Self::Discover | Self::DiscoverPorts | Self::Status | Self::Cancel | Self::Debug | Self::Info => {}
             Self::Bootstrap { index, variant, blobs } => {
                 out.push(*index);
                 push_u8_prefixed(&mut out, "variant", variant)?;
@@ -180,6 +183,7 @@ impl Request {
             Command::Discover => Self::Discover,
             Command::Debug => Self::Debug,
             Command::Info => Self::Info,
+            Command::DiscoverPorts => Self::DiscoverPorts,
             Command::Status => Self::Status,
             Command::Cancel => Self::Cancel,
             Command::Bootstrap => {
@@ -505,5 +509,115 @@ impl DeviceEntry {
             return Err(ProtoError::Malformed("partial device entry"));
         }
         payload.chunks(Self::LEN).map(Self::decode).collect()
+    }
+}
+
+/// One entry of a `DISCOVER_PORTS` reply: a [`DeviceEntry`] and where the device is
+/// plugged in.
+///
+/// Wire form: the 8 entry bytes, then `[n u8][port u8 x n]`. The port path is the
+/// chain of hub port numbers from the root hub, which is what Linux spells
+/// `bus-p1.p2.p3` (the bus number is the entry's own). It is the one identifier that
+/// survives a bootrom to gadget re-enumeration, so a client that names a device by it
+/// keeps naming the same board. An empty path means the platform could not read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortEntry {
+    /// The device, as `DISCOVER` reports it.
+    pub entry: DeviceEntry,
+    /// Hub port numbers from the root hub down.
+    pub port: Vec<u8>,
+}
+
+impl PortEntry {
+    /// The entry's wire bytes.
+    ///
+    /// # Errors
+    /// [`ProtoError::FieldTooLong`] for a path longer than 255 ports (a USB tree is at
+    /// most seven tiers deep, so this is a malformed device and not a real one).
+    pub fn encode(&self) -> Result<Vec<u8>, ProtoError> {
+        let mut out = self.entry.encode().to_vec();
+        push_u8_prefixed(&mut out, "port", &self.port)?;
+        Ok(out)
+    }
+
+    /// A whole `DISCOVER_PORTS` OK payload: N entries and nothing else.
+    ///
+    /// # Errors
+    /// [`ProtoError::Malformed`] when an entry is cut short or bytes trail the last one.
+    pub fn decode_list(payload: &[u8]) -> Result<Vec<Self>, ProtoError> {
+        let mut reader = Reader::new(payload);
+        let mut entries = Vec::new();
+        while !reader.is_empty() {
+            let head = reader.take(DeviceEntry::LEN, "partial device entry")?;
+            let entry = DeviceEntry::decode(&head)?;
+            let port = reader.length_prefixed("partial port path")?;
+            entries.push(Self { entry, port });
+        }
+        Ok(entries)
+    }
+}
+
+#[cfg(test)]
+mod port_entry_tests {
+    use super::{DeviceEntry, PortEntry};
+    use crate::{Command, ProtoError, Request, WireVariant};
+
+    fn entry(address: u8) -> DeviceEntry {
+        DeviceEntry {
+            bus: 2,
+            address,
+            vendor: 0xA108,
+            product: 0xC309,
+            stage: 0,
+            variant: WireVariant::UNKNOWN,
+        }
+    }
+
+    #[test]
+    fn a_list_round_trips_with_its_ports() -> Result<(), ProtoError> {
+        let rows = vec![
+            PortEntry {
+                entry: entry(7),
+                port: vec![1, 2, 1, 4],
+            },
+            PortEntry {
+                entry: entry(9),
+                port: Vec::new(),
+            },
+        ];
+        let mut payload = Vec::new();
+        for row in &rows {
+            payload.extend(row.encode()?);
+        }
+        assert_eq!(payload.len(), 8 + 1 + 4 + 8 + 1);
+        assert_eq!(&payload[8..13], &[4, 1, 2, 1, 4]);
+        assert_eq!(PortEntry::decode_list(&payload)?, rows);
+        assert_eq!(PortEntry::decode_list(&[])?, Vec::new());
+        Ok(())
+    }
+
+    #[test]
+    fn a_cut_short_list_is_refused() -> Result<(), ProtoError> {
+        let whole = PortEntry {
+            entry: entry(7),
+            port: vec![1, 2],
+        }
+        .encode()?;
+        for len in 1..whole.len() {
+            assert!(
+                PortEntry::decode_list(&whole[..len]).is_err(),
+                "{len} bytes must not parse"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_command_is_header_only_and_byte_11() -> Result<(), ProtoError> {
+        assert_eq!(Command::DiscoverPorts.wire_byte(), 11);
+        assert_eq!(Request::DiscoverPorts.encode()?, Vec::<u8>::new());
+        assert_eq!(Request::decode(Command::DiscoverPorts, &[])?, Request::DiscoverPorts);
+        assert!(Request::decode(Command::DiscoverPorts, &[0]).is_err());
+        Ok(())
     }
 }

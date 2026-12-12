@@ -33,7 +33,7 @@ pub use frame::{Command, HEADER_LEN, RequestHeader, ResponseHeader, Status, exce
 pub use info::{DaemonInfo, Loaders};
 pub use progress::ProgressBody;
 pub use request::{
-    Blobs, DeviceEntry, ERASE_ALT, ERASE_TOKEN, Request, WRITE_ERASE_FIRST, WRITE_VERIFY, split_write_flags,
+    Blobs, DeviceEntry, ERASE_ALT, ERASE_TOKEN, PortEntry, Request, WRITE_ERASE_FIRST, WRITE_VERIFY, split_write_flags,
     write_flags,
 };
 pub use variant::WireVariant;

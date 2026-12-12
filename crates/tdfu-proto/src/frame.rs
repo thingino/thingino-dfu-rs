@@ -6,9 +6,9 @@ use crate::error::ProtoError;
 /// (1) + `payload_len` (4).
 pub const HEADER_LEN: usize = 10;
 
-/// The ten commands: the C's eight at protocol version 1; `Debug`, added so a client can
-/// ask for the daemon's protocol narration over the wire; and `Info`, so it can ask what
-/// the daemon is.
+/// The eleven commands: the C's eight at protocol version 1; `Debug`, added so a client can
+/// ask for the daemon's protocol narration over the wire; `Info`, so it can ask what
+/// the daemon is; and `DiscoverPorts`, a device list that carries each device's USB port.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -41,11 +41,16 @@ pub enum Command {
     /// A daemon that predates it answers "unknown command", which a client reads as "one
     /// with a loader tree", which every daemon before it was.
     Info = 10,
+    /// [`Command::Discover`], with each entry followed by the device's USB port path
+    /// ([`PortEntry`](crate::PortEntry)), so a client can name a device by where it is
+    /// plugged in. Replaces the connection's listing exactly as `Discover` does. A daemon
+    /// that predates it answers "unknown command" and the connection continues.
+    DiscoverPorts = 11,
 }
 
 impl Command {
     /// Every command, for exhaustive tests.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Discover,
         Self::Bootstrap,
         Self::Write,
@@ -56,6 +61,7 @@ impl Command {
         Self::Reboot,
         Self::Debug,
         Self::Info,
+        Self::DiscoverPorts,
     ];
 
     /// The wire byte.
@@ -81,6 +87,7 @@ impl Command {
             8 => Self::Reboot,
             9 => Self::Debug,
             10 => Self::Info,
+            11 => Self::DiscoverPorts,
             _ => return Err(ProtoError::UnknownCommand),
         })
     }
@@ -527,7 +534,7 @@ mod tests {
             Command::Info,
             "10 asks what the daemon is"
         );
-        assert!(Command::from_wire_byte(11).is_err(), "11 is not a command yet");
+        assert!(Command::from_wire_byte(12).is_err(), "12 is not a command yet");
         Ok(())
     }
 
