@@ -17,6 +17,9 @@ use tdfu_core::model::Stage;
 use tdfu_core::{Error, Result, ops};
 use tdfu_usb::{DeviceDescriptors, LocalUsbBackend};
 
+use crate::plan::Target;
+use crate::usbport::{self, UsbPort};
+
 /// What to do about a bus with no Ingenic device on it.
 ///
 /// Shared with [`remote`](crate::remote), whose `entry` says the same thing about a
@@ -48,6 +51,10 @@ pub struct Selected<Id> {
     /// Bootrom, gadget, firmware — or `None` for "this cannot be told from the
     /// descriptors", which is never treated as a bootrom.
     pub stage: Option<Stage>,
+    /// How many Ingenic devices were on the bus when this one was picked.
+    pub count: usize,
+    /// Picked by `--usb-port` rather than by list position.
+    pub by_port: bool,
 }
 
 impl<Id> Selected<Id> {
@@ -103,7 +110,62 @@ pub async fn select<B: LocalUsbBackend>(backend: &B, index: u8) -> Result<Select
         id: device.id.clone(),
         descriptors: device.descriptors.clone(),
         stage,
+        count: listing.len(),
+        by_port: false,
     })
+}
+
+/// Pick the device plugged in at `port`, whatever row it holds in the listing.
+///
+/// # Errors
+/// [`Error::Usb`] if the bus cannot be enumerated; [`Error::Invalid`] when nothing is on
+/// that port, naming the ports that do have a device so a typo or a board that has moved
+/// is visible in the message.
+pub async fn select_port<B: LocalUsbBackend>(backend: &B, port: &UsbPort) -> Result<Selected<B::DeviceId>> {
+    let listing = backend.list().await?;
+    let found = listing
+        .iter()
+        .position(|device| port.is(device.descriptors.bus, &device.descriptors.port_path));
+    let Some(position) = found else {
+        let present = listing
+            .iter()
+            .map(|device| {
+                let d = &device.descriptors;
+                let stage = ops::classify(d).map_or("unclassified".to_owned(), |stage| stage.to_string());
+                format!("{} ({stage})", usbport::describe(d.bus, &d.port_path))
+            })
+            .collect::<Vec<_>>();
+        return Err(Error::Invalid(if present.is_empty() {
+            format!("nothing is plugged in at USB port {port}: no Ingenic devices on the bus: {EMPTY_BUS_ADVICE}")
+        } else {
+            format!(
+                "nothing is plugged in at USB port {port}; Ingenic devices are at: {}",
+                present.join(", ")
+            )
+        }));
+    };
+    let device = &listing[position];
+    let stage = ops::classify(&device.descriptors);
+    tracing::debug!(%port, position, ?stage, "selected the target device by port");
+    Ok(Selected {
+        index: u8::try_from(position).unwrap_or(u8::MAX),
+        id: device.id.clone(),
+        descriptors: device.descriptors.clone(),
+        stage,
+        count: listing.len(),
+        by_port: true,
+    })
+}
+
+/// The device the plan names: `--usb-port` when given, else `-i`.
+///
+/// # Errors
+/// As [`select`] and [`select_port`].
+pub async fn pick<B: LocalUsbBackend>(backend: &B, target: &Target) -> Result<Selected<B::DeviceId>> {
+    match &target.usb_port {
+        Some(port) => select_port(backend, port).await,
+        None => select(backend, target.index).await,
+    }
 }
 
 /// Find the device that re-enumerated on `port_path`, whatever index it landed on.
@@ -128,7 +190,11 @@ pub async fn select<B: LocalUsbBackend>(backend: &B, index: u8) -> Result<Select
 /// # Errors
 /// [`Error::Usb`] if the bus cannot be enumerated; [`Error::Invalid`] when `port_path`
 /// is empty, because no gadget on the bus can be told from any other.
-pub async fn find_gadget<B: LocalUsbBackend>(backend: &B, port_path: &[u8]) -> Result<Option<Selected<B::DeviceId>>> {
+pub async fn find_gadget<B: LocalUsbBackend>(
+    backend: &B,
+    bus: u8,
+    port_path: &[u8],
+) -> Result<Option<Selected<B::DeviceId>>> {
     if port_path.is_empty() {
         return Err(Error::Invalid(UNREADABLE_PORT.to_owned()));
     }
@@ -137,7 +203,7 @@ pub async fn find_gadget<B: LocalUsbBackend>(backend: &B, port_path: &[u8]) -> R
         if ops::classify(&device.descriptors) != Some(Stage::Gadget) {
             continue;
         }
-        if device.descriptors.port_path != port_path {
+        if device.descriptors.port_path != port_path || device.descriptors.bus != bus {
             continue;
         }
         // The listing is at most 256 entries in practice and `-i` is a byte, so a
@@ -150,6 +216,8 @@ pub async fn find_gadget<B: LocalUsbBackend>(backend: &B, port_path: &[u8]) -> R
             id: device.id.clone(),
             descriptors: device.descriptors.clone(),
             stage: Some(Stage::Gadget),
+            count: listing.len(),
+            by_port: false,
         }));
     }
     Ok(None)
@@ -227,6 +295,8 @@ mod tests {
                 id: 0_usize,
                 descriptors: crate::fake::gadget_descriptors(1, 7),
                 stage,
+                count: 1,
+                by_port: false,
             };
             assert_eq!(selected.describe(), phrase, "{stage:?}");
         }
@@ -250,12 +320,12 @@ mod tests {
     fn disc_the_gadget_is_found_by_its_port_path() -> TestResult {
         // `FakeBackend::gadget()` sits on port path [4, 3]; the bootrom on [4, 2].
         let backend = FakeBackend::new(vec![FakeBackend::bootrom(t31_regs(0x2222_1111)), FakeBackend::gadget()]);
-        let found = block_on(find_gadget(&backend, &[4, 3]))?.ok_or("the gadget is on [4, 3]")?;
+        let found = block_on(find_gadget(&backend, 1, &[4, 3]))?.ok_or("the gadget is on [4, 3]")?;
         assert_eq!(found.index, 1);
         assert_eq!(found.stage, Some(Stage::Gadget));
 
         // A port path with no gadget on it finds nothing, even though a gadget exists.
-        assert!(block_on(find_gadget(&backend, &[9, 9]))?.is_none());
+        assert!(block_on(find_gadget(&backend, 1, &[9, 9]))?.is_none());
         Ok(())
     }
 
@@ -271,7 +341,7 @@ mod tests {
             FakeBackend::gadget(),
             FakeBackend::probeable_gadget_at(vec![7, 1]),
         ]);
-        let Err(Error::Invalid(message)) = block_on(find_gadget(&backend, &[])) else {
+        let Err(Error::Invalid(message)) = block_on(find_gadget(&backend, 1, &[])) else {
             return Err("an unreadable port path must be refused, not guessed at".into());
         };
         assert!(message.contains("port path could not be read"), "{message}");
@@ -284,7 +354,46 @@ mod tests {
     #[test]
     fn a_bus_with_no_gadget_answers_none() -> TestResult {
         let backend = FakeBackend::new(vec![FakeBackend::bootrom(t31_regs(0x2222_1111))]);
-        assert!(block_on(find_gadget(&backend, &[4, 2]))?.is_none());
+        assert!(block_on(find_gadget(&backend, 1, &[4, 2]))?.is_none());
+        Ok(())
+    }
+
+    /// The port picks the board whatever row it holds; a missing port says what is there.
+    #[test]
+    fn a_port_picks_its_device_and_a_missing_one_is_named() -> TestResult {
+        use super::select_port;
+        use crate::usbport::UsbPort;
+        let backend = FakeBackend::new(vec![FakeBackend::gadget(), FakeBackend::bootrom(t31_regs(0x2222_1111))]);
+        let bootrom = block_on(select_port(&backend, &"1-4.2".parse::<UsbPort>()?))?;
+        assert_eq!(bootrom.index, 1);
+        assert!(bootrom.is_bootrom() && bootrom.by_port);
+        let gadget = block_on(select_port(&backend, &"1-4.3".parse::<UsbPort>()?))?;
+        assert_eq!(gadget.index, 0);
+        assert!(gadget.is_gadget());
+        assert_eq!(backend.opened(), Vec::<usize>::new(), "selection opens nothing");
+
+        // Same path on another bus is another port.
+        let Err(Error::Invalid(message)) = block_on(select_port(&backend, &"2-4.2".parse::<UsbPort>()?)) else {
+            return Err("a port on the wrong bus must be refused".into());
+        };
+        assert!(
+            message.contains("1-4.3 (gadget)") && message.contains("1-4.2 (bootrom)"),
+            "{message}"
+        );
+
+        let empty = FakeBackend::new(Vec::new());
+        let Err(Error::Invalid(none)) = block_on(select_port(&empty, &"1-4.2".parse::<UsbPort>()?)) else {
+            return Err("an empty bus must be refused".into());
+        };
+        assert!(none.contains("no Ingenic devices"), "{none}");
+        Ok(())
+    }
+
+    /// The gadget that re-enumerated on another bus at the same path is not the one.
+    #[test]
+    fn a_gadget_on_another_bus_is_not_followed() -> TestResult {
+        let backend = FakeBackend::new(vec![FakeBackend::gadget()]);
+        assert!(block_on(find_gadget(&backend, 2, &[4, 3]))?.is_none());
         Ok(())
     }
 }

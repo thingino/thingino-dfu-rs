@@ -173,6 +173,7 @@ where
         transport: None,
         alt: None,
         bar: render::Bar::new(),
+        warned: std::cell::Cell::new(false),
     };
     let outcome = session.act_all(out, err).await;
     // Whatever happened, the counter does not get to leave a half-drawn line behind the
@@ -273,6 +274,8 @@ struct Session<'a, B: LocalUsbBackend, C: Sleeper> {
     alt: Option<u8>,
     /// Where an operation's account of itself goes.
     bar: render::Bar,
+    /// The several-devices warning for `-i` has been printed.
+    warned: std::cell::Cell<bool>,
 }
 
 impl<B, C> Session<'_, B, C>
@@ -280,6 +283,21 @@ where
     B: LocalUsbBackend,
     C: Sleeper,
 {
+    /// `-i` is a list position, and the list reorders as boards come and go. With more
+    /// than one device on the bus say so once, and name the selector that does not move.
+    fn warn_if_ambiguous<Id>(&self, device: &Selected<Id>, err: &mut dyn Write) -> std::io::Result<()> {
+        if device.by_port || device.count < 2 || self.warned.replace(true) {
+            return Ok(());
+        }
+        writeln!(
+            err,
+            "warning: {} Ingenic devices are on the bus and -i {} picks by list position, which changes when a \
+             board is plugged, unplugged or re-enumerates; --usb-port <path> (the Port column of -l) names the \
+             device by where it is plugged in",
+            device.count, device.index
+        )
+    }
+
     /// Every action in the plan, in the fixed order.
     ///
     /// # Why the gadget is prepared here rather than inside each arm
@@ -348,7 +366,8 @@ where
     /// It is in the **device** class: exit 1, because nothing was
     /// written.
     async fn diag(&self, out: &mut dyn Write, err: &mut dyn Write) -> tdfu_core::Result<()> {
-        let device = target::select(self.backend, self.plan.target.index).await?;
+        let device = target::pick(self.backend, &self.plan.target).await?;
+        self.warn_if_ambiguous(&device, err)?;
         writeln!(err, "Reading the eFuse shadow of device {}.", device.index)?;
         let transport = self.backend.open(&device.id).await?;
 
@@ -386,7 +405,20 @@ where
     /// but says nothing at all when it fails, which is a silence with nothing to grep
     /// for; this says what happened.
     async fn list_alts(&mut self, listing: &Listing, out: &mut dyn Write, err: &mut dyn Write) {
-        let index = self.plan.target.index;
+        let index = match &self.plan.target.usb_port {
+            Some(port) => {
+                let found = listing
+                    .rows
+                    .iter()
+                    .position(|row| port.is(row.descriptors.bus, &row.descriptors.port_path));
+                let Some(position) = found else {
+                    let _ignored = writeln!(err, "note: nothing is plugged in at USB port {port}");
+                    return;
+                };
+                u8::try_from(position).unwrap_or(u8::MAX)
+            }
+            None => self.plan.target.index,
+        };
         let Some(row) = listing.rows.get(usize::from(index)) else {
             return;
         };
@@ -423,7 +455,8 @@ where
 
     /// `-b`, and the implicit form in front of every transfer.
     async fn bootstrap(&mut self, trigger: BootstrapTrigger, err: &mut dyn Write) -> tdfu_core::Result<()> {
-        let device = target::select(self.backend, self.plan.target.index).await?;
+        let device = target::pick(self.backend, &self.plan.target).await?;
+        self.warn_if_ambiguous(&device, err)?;
 
         // Already a gadget: there is nothing to do, and saying so is not the same as
         // doing it silently. `-b` twice in a row is a routine bench sequence, and the
@@ -471,8 +504,14 @@ where
         // Nothing in `ops::bootstrap` waits for the gadget; that is the
         // caller's job, and this is the caller.
         let mut narrate = |line: &str| writeln!(err, "{line}");
-        let gadget =
-            wait::wait_for_gadget(self.backend, self.clock, &device.descriptors.port_path, &mut narrate).await?;
+        let gadget = wait::wait_for_gadget(
+            self.backend,
+            self.clock,
+            device.descriptors.bus,
+            &device.descriptors.port_path,
+            &mut narrate,
+        )
+        .await?;
         writeln!(
             err,
             "The U-Boot DFU gadget is up at index {} (was {}).",
@@ -538,11 +577,14 @@ where
     /// reboot-only run (`cli/main.c:538-556`) and then never uses the answer.
     async fn prepare(&mut self, err: &mut dyn Write) -> tdfu_core::Result<()> {
         if self.transport.is_none() {
-            let device = match &self.gadget {
+            let device = if let Some(gadget) = &self.gadget {
                 // The bootstrap already found it — possibly at a different index, because
                 // a device that re-enumerates moves in the listing.
-                Some(gadget) => gadget.clone(),
-                None => target::select(self.backend, self.plan.target.index).await?,
+                gadget.clone()
+            } else {
+                let device = target::pick(self.backend, &self.plan.target).await?;
+                self.warn_if_ambiguous(&device, err)?;
+                device
             };
             if !device.is_gadget() {
                 return Err(no_gadget(&device));
@@ -802,6 +844,7 @@ mod tests {
     fn target() -> Target {
         Target {
             index: 0,
+            usb_port: None,
             alt: AltSel::Default,
             cpu: None,
             size: None,
@@ -1932,6 +1975,113 @@ mod tests {
             Some(&payload[..]),
             "and it landed on the gadget the bootstrap produced"
         );
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // `--usb-port`: the device is named by where it is plugged in.
+    // -----------------------------------------------------------------
+
+    /// Two bootroms: the one the test names at `[4, 2]`, and another board at `[4, 5]`.
+    fn other_bootrom() -> crate::fake::FakeDevice {
+        FakeBackend::bootrom_at(
+            crate::fake::bootrom_descriptors(1, 8).with_port_path(vec![4, 5]),
+            t31_regs(0x2222_1111),
+        )
+    }
+
+    /// `-w --usb-port 1-4.2` bootstraps the board on that port even when it is listed
+    /// second, follows it through the re-enumeration (the gadget lists at another index),
+    /// and writes to it.
+    #[test]
+    fn a_port_selects_the_board_and_follows_it_through_the_reenumeration() -> TestResult {
+        let scratch = Scratch::new("port-follow")?;
+        scratch.loader_tree(Variant::T31x)?;
+        let payload = image(4200);
+        let source = scratch.write("fw.bin", &payload)?;
+        let gadget = loader_gadget(8192);
+        let backend = FakeBackend::appearing(vec![
+            vec![
+                other_bootrom(),
+                FakeBackend::bootstrappable_bootrom(b"stage-1".to_vec(), b"u-boot".to_vec()),
+            ],
+            // The other board is still a bootrom; the one we picked is now the gadget, behind it.
+            vec![other_bootrom(), FakeBackend::emulated_gadget_at(&gadget, vec![4, 2])],
+        ]);
+        let plan = crate::cli::Cli::try_parse_from([
+            "thingino-dfu",
+            "-w",
+            &source.display().to_string(),
+            "--cpu",
+            "t31x",
+            "--usb-port",
+            "1-4.2",
+            "--firmware-dir",
+            &scratch.root().display().to_string(),
+        ])?
+        .into_plan()?;
+        let (_, err) = drive(&backend, &plan)?;
+
+        assert!(
+            err.contains("Bootstrapping device 1"),
+            "the port, not index 0, was bootstrapped: {err}"
+        );
+        assert!(err.contains("gadget is up at index 1 (was 1)"), "{err}");
+        assert!(
+            !err.contains("warning:"),
+            "naming a port is the fix, not the warning: {err}"
+        );
+        assert_eq!(
+            gadget.medium(0).as_deref().map(|medium| &medium[..payload.len()]),
+            Some(&payload[..]),
+            "the image landed on the gadget at the chosen port"
+        );
+        Ok(())
+    }
+
+    /// Nothing at the port: refused, naming what is on the bus, and nothing is opened.
+    #[test]
+    fn a_port_with_nothing_on_it_is_refused() -> TestResult {
+        let backend = FakeBackend::new(vec![other_bootrom(), FakeBackend::gadget()]);
+        let plan = crate::cli::Cli::try_parse_from(["thingino-dfu", "-b", "--usb-port", "1-4.9"])?.into_plan()?;
+        let (failure, _, _) = drive_err(&backend, &plan)?;
+        let text = failure.to_string();
+        assert!(text.contains("nothing is plugged in at USB port 1-4.9"), "{text}");
+        assert!(
+            text.contains("1-4.5 (bootrom)") && text.contains("1-4.3 (gadget)"),
+            "{text}"
+        );
+        assert_eq!(backend.opened(), Vec::<usize>::new());
+        Ok(())
+    }
+
+    /// `-i` with several devices on the bus warns, once, and says what to use instead.
+    #[test]
+    fn an_index_with_several_devices_warns() -> TestResult {
+        let backend = FakeBackend::new(vec![FakeBackend::gadget(), other_bootrom()]);
+        let plan = crate::cli::Cli::try_parse_from(["thingino-dfu", "-b", "-i", "0"])?.into_plan()?;
+        let (_, err) = drive(&backend, &plan)?;
+        assert_eq!(
+            err.matches("warning: 2 Ingenic devices are on the bus").count(),
+            1,
+            "{err}"
+        );
+        assert!(err.contains("--usb-port"), "{err}");
+
+        let alone = FakeBackend::new(vec![FakeBackend::gadget()]);
+        let (_, quiet) = drive(&alone, &plan)?;
+        assert!(!quiet.contains("warning:"), "{quiet}");
+        Ok(())
+    }
+
+    /// `-l --usb-port` still lists; the alt block follows the port, not index 0.
+    #[test]
+    fn a_list_with_a_port_that_is_absent_says_so() -> TestResult {
+        let backend = FakeBackend::new(vec![FakeBackend::gadget()]);
+        let plan = crate::cli::Cli::try_parse_from(["thingino-dfu", "-l", "--usb-port", "1-4.9"])?.into_plan()?;
+        let (out, err) = drive(&backend, &plan)?;
+        assert!(out.contains("1-4.3"), "{out}");
+        assert!(err.contains("nothing is plugged in at USB port 1-4.9"), "{err}");
         Ok(())
     }
 }

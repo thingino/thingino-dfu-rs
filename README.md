@@ -99,7 +99,9 @@ thingino-dfu --diag                     # eFuse, serial and secure-boot state, r
 
 Operations run in a fixed order whatever order they are typed in: bootstrap, erase, write,
 verify, read, reboot. A write or a read bootstraps a bootrom device first when it has to.
-`-i` picks a device by the number `-l` gave it, `--alt` a DFU alt setting by name or
+`-i` picks a device by the number `-l` gave it, which shifts as boards come and go;
+`--usb-port 2-1.2.1.4` picks it by the USB port in `-l`'s Port column instead, and keeps
+following it through the bootrom to U-Boot re-enumeration. `--alt` a DFU alt setting by name or
 number, `--cpu` forces the SoC variant instead of detecting it, `--spl` and `--uboot`
 substitute your own loader images, `--firmware-dir` points at another loader tree, and
 `--size` stops a read after that many bytes. `--help` has the full list.

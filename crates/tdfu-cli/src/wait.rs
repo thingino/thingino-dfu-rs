@@ -135,6 +135,7 @@ pub const REENUMERATING: &str = "Waiting for the U-Boot DFU gadget to enumerate.
 pub async fn wait_for_gadget<B, C>(
     backend: &B,
     clock: &C,
+    bus: u8,
     port_path: &[u8],
     narrate: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> Result<Selected<B::DeviceId>>
@@ -144,7 +145,7 @@ where
 {
     narrate(REENUMERATING)?;
     for attempt in 0..REENUM_ATTEMPTS {
-        if let Some(gadget) = target::find_gadget(backend, port_path).await? {
+        if let Some(gadget) = target::find_gadget(backend, bus, port_path).await? {
             tracing::debug!(attempt, index = gadget.index, "the gadget re-enumerated");
             return Ok(gadget);
         }
@@ -243,7 +244,7 @@ mod tests {
 
         // The post-bootstrap wait is not satisfied by a bootrom, however long it looks.
         let clock = RecordingClock::new();
-        let never = block_on(wait_for_gadget(&bootrom, &clock, &[4, 2], &mut |_| Ok(())));
+        let never = block_on(wait_for_gadget(&bootrom, &clock, 1, &[4, 2], &mut |_| Ok(())));
         assert!(never.is_err(), "a bootrom is not the gadget a bootstrap produces");
         assert_eq!(clock.slept().len(), REENUM_ATTEMPTS, "the window is bounded");
 
@@ -255,6 +256,7 @@ mod tests {
         let found = block_on(wait_for_gadget(
             &reenumerated,
             &RecordingClock::new(),
+            1,
             &[4, 3],
             &mut |_| Ok(()),
         ))?;
@@ -268,7 +270,7 @@ mod tests {
         let bootrom = FakeBackend::new(vec![FakeBackend::bootrom(crate::fake::t31_regs(0x2222_1111))]);
         let clock = RecordingClock::new();
         let lines = RefCell::new(Vec::new());
-        let outcome = block_on(wait_for_gadget(&bootrom, &clock, &[4, 2], &mut recorder(&lines)));
+        let outcome = block_on(wait_for_gadget(&bootrom, &clock, 1, &[4, 2], &mut recorder(&lines)));
 
         assert!(outcome.is_err());
         assert_eq!(clock.slept(), vec![REENUM_INTERVAL; REENUM_ATTEMPTS]);

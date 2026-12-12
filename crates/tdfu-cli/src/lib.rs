@@ -44,6 +44,7 @@ pub mod render;
 pub mod run;
 pub mod runtime;
 pub mod target;
+pub mod usbport;
 pub mod wait;
 
 #[cfg(test)]

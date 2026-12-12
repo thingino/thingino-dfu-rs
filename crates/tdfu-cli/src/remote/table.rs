@@ -14,9 +14,11 @@
 //! therefore true of the layout and the vocabulary, and **not** of the content: three
 //! things the wire cannot carry are missing, and each is named rather than invented.
 //!
-//! * **No `Port` column.** The port path is the one identifier that survives a
-//!   bootrom → gadget re-enumeration, and the wire's eight-byte entry has no room for
-//!   it. An invented column is worse than an absent one.
+//! * **The `Port` column only when the daemon reports ports.** The port path is the one
+//!   identifier that survives a bootrom → gadget re-enumeration. The eight-byte
+//!   `DISCOVER` entry has no room for it; a daemon that answers `DISCOVER_PORTS` sends it,
+//!   and one that does not gets the table without the column, since an invented column
+//!   is worse than an absent one.
 //! * **The SoC column can say `unknown`,** because the daemon may not know: it reports
 //!   `0xFF` for a gadget whose port it has no cached detection for (the C
 //!   pre-seeded ordinal 6, `t31x`, instead, and every client rendered that
@@ -36,18 +38,26 @@ use tdfu_proto::DeviceEntry;
 
 use crate::remote::error::Address;
 use crate::render;
+use crate::usbport;
 
 /// The columns, in order.
 const HEADERS: [&str; 6] = ["#", "Bus", "Addr", "VID:PID", "Stage", "SoC"];
 
+/// The columns when each row carries its port, the local table's order.
+const HEADERS_WITH_PORT: [&str; 7] = ["#", "Bus", "Addr", "Port", "VID:PID", "Stage", "SoC"];
+
 /// Which columns are right-aligned: the three numeric ones, as locally.
 const RIGHT: [bool; 6] = [true, true, true, false, false, false];
 
-/// Write the daemon's device list.
+/// The same, with the port column.
+const RIGHT_WITH_PORT: [bool; 7] = [true, true, true, false, false, false, false];
+
+/// Write the daemon's device list. `ports` is each row's port path, or empty when the
+/// daemon did not report any.
 ///
 /// # Errors
 /// Whatever `out` raises.
-pub fn render(at: &Address, entries: &[DeviceEntry], out: &mut dyn Write) -> io::Result<()> {
+pub fn render(at: &Address, entries: &[DeviceEntry], ports: &[Vec<u8>], out: &mut dyn Write) -> io::Result<()> {
     if entries.is_empty() {
         // The C prints `Found 0 device(s) (remote):` (`cli/remote.c:423`) and then a
         // table with no rows (`:424-425` are the header and the rule), which reads as a
@@ -61,15 +71,34 @@ pub fn render(at: &Address, entries: &[DeviceEntry], out: &mut dyn Write) -> io:
     writeln!(out, "Found {count} {plural} on {at}:")?;
     writeln!(out)?;
 
+    let with_port = ports.len() == entries.len();
     let cells: Vec<Vec<String>> = entries
         .iter()
         .enumerate()
-        .map(|(index, entry)| cells_of(index, *entry))
+        .map(|(index, entry)| {
+            let mut cells = cells_of(index, *entry);
+            if with_port {
+                cells.insert(3, usbport::describe(entry.bus, &ports[index]));
+            }
+            cells
+        })
         .collect();
-    let widths = render::widths(&HEADERS, &cells);
-    writeln!(out, "{}", render::line(&HEADERS.map(String::from), &widths, &RIGHT))?;
-    for row in &cells {
-        writeln!(out, "{}", render::line(row, &widths, &RIGHT))?;
+    if with_port {
+        let widths = render::widths(&HEADERS_WITH_PORT, &cells);
+        writeln!(
+            out,
+            "{}",
+            render::line(&HEADERS_WITH_PORT.map(String::from), &widths, &RIGHT_WITH_PORT)
+        )?;
+        for row in &cells {
+            writeln!(out, "{}", render::line(row, &widths, &RIGHT_WITH_PORT))?;
+        }
+    } else {
+        let widths = render::widths(&HEADERS, &cells);
+        writeln!(out, "{}", render::line(&HEADERS.map(String::from), &widths, &RIGHT))?;
+        for row in &cells {
+            writeln!(out, "{}", render::line(row, &widths, &RIGHT))?;
+        }
     }
     Ok(())
 }
@@ -92,7 +121,7 @@ fn cells_of(index: usize, entry: DeviceEntry) -> Vec<String> {
 ///
 /// `2` is `gadget`, not the C's `dfu` (`cli/remote.c:429`): `Stage::Gadget`'s `Display`
 /// is what `-l` prints locally, and one word per state is the point.
-fn stage_name(stage: u8) -> String {
+pub(super) fn stage_name(stage: u8) -> String {
     match stage {
         0 => "bootrom".to_owned(),
         1 => "firmware".to_owned(),
@@ -117,7 +146,7 @@ mod tests {
 
     fn text(entries: &[DeviceEntry]) -> Result<String, Box<dyn std::error::Error>> {
         let mut out = Vec::new();
-        render(&at(), entries, &mut out)?;
+        render(&at(), entries, &[], &mut out)?;
         Ok(String::from_utf8(out)?)
     }
 

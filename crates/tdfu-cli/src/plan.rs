@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 
 use tdfu_core::model::{AltSel, Variant};
 
+use crate::usbport::UsbPort;
+
 /// One user-visible operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -143,6 +145,9 @@ pub struct Target {
     /// `-i`: the row number `-l` printed. Bounded to one byte at parse time, so it can
     /// never wrap onto device 0 the way the C's `(uint8_t)` cast does.
     pub index: u8,
+    /// `--usb-port`: the device plugged in at this port, whatever row `-l` gives it.
+    /// When set it is what selects the device and `index` is not consulted.
+    pub usb_port: Option<UsbPort>,
     /// `--alt`, or [`AltSel::Default`] for the default-alt rules.
     pub alt: AltSel,
     /// `--cpu`: skip detection and use this variant's loaders.
@@ -316,6 +321,21 @@ pub enum PlanError {
         flag: u16,
     },
 
+    /// `--usb-port` (or `--port` with a path) beside `-i`.
+    #[error(
+        "--usb-port and -i both choose the device; give one (-i is the row number, --usb-port the Port column of -l)"
+    )]
+    PortAndIndex,
+
+    /// Two different USB port paths.
+    #[error("two USB ports were named ({first} and {second}); give one")]
+    TwoUsbPorts {
+        /// The `--usb-port` one.
+        first: String,
+        /// The `--port` one.
+        second: String,
+    },
+
     /// `--cpu`, `--spl`, `--uboot` or `--firmware-dir` with nothing to bootstrap.
     #[error(
         "{option} chooses the loaders a bootstrap uploads; nothing in this command bootstraps. \
@@ -348,6 +368,7 @@ mod tests {
     fn target() -> Target {
         Target {
             index: 0,
+            usb_port: None,
             alt: AltSel::Default,
             cpu: None,
             size: None,

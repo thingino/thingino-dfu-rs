@@ -125,17 +125,30 @@ fn discovered_rows(rows: &[(u8, WireVariant)]) -> Vec<u8> {
     rows.iter()
         .enumerate()
         .flat_map(|(position, &(stage, variant))| {
-            DeviceEntry {
-                bus: 1,
-                address: 7_u8.saturating_add(u8::try_from(position).unwrap_or(u8::MAX)),
-                vendor: 0xA108,
-                product: 0xC309,
-                stage,
-                variant,
-            }
-            .encode()
+            let at = u8::try_from(position).unwrap_or(u8::MAX);
+            port_row(
+                DeviceEntry {
+                    bus: 1,
+                    address: 7_u8.saturating_add(at),
+                    vendor: 0xA108,
+                    product: 0xC309,
+                    stage,
+                    variant,
+                },
+                &[1, at.saturating_add(1)],
+            )
         })
         .collect()
+}
+
+/// One `DISCOVER_PORTS` row: the entry and the port path behind it.
+fn port_row(entry: DeviceEntry, port: &[u8]) -> Vec<u8> {
+    tdfu_proto::PortEntry {
+        entry,
+        port: port.to_vec(),
+    }
+    .encode()
+    .unwrap_or_default()
 }
 
 /// A `DISCOVER` payload with one device in it.
@@ -220,7 +233,7 @@ fn rpc_cli_remote_flow_runs_the_whole_plan_in_order() -> TestResult {
     assert_eq!(
         commands,
         vec![
-            Command::Discover.wire_byte(),
+            Command::DiscoverPorts.wire_byte(),
             Command::Info.wire_byte(),
             Command::Bootstrap.wire_byte(),
             Command::Write.wire_byte(), // --erase
@@ -444,6 +457,7 @@ fn a_verify_with_no_write_is_a_disagreement_not_a_success() -> TestResult {
         vec![Action::Verify],
         Target {
             index: 0,
+            usb_port: None,
             alt: AltSel::Default,
             cpu: None,
             size: None,
@@ -549,7 +563,7 @@ fn a_gadget_target_is_not_bootstrapped_again() -> TestResult {
     let commands: Vec<u8> = transcript.requests.iter().map(|(command, _)| *command).collect();
     assert_eq!(
         commands,
-        vec![Command::Discover.wire_byte(), Command::Reboot.wire_byte()],
+        vec![Command::DiscoverPorts.wire_byte(), Command::Reboot.wire_byte()],
         "no BOOTSTRAP for a device that is already the gadget"
     );
     Ok(())
@@ -598,9 +612,9 @@ fn a_bootrom_that_is_still_booting_is_waited_for_rather_than_refused() -> TestRe
     assert_eq!(
         commands,
         vec![
-            Command::Discover.wire_byte(),
-            Command::Discover.wire_byte(),
-            Command::Discover.wire_byte(),
+            Command::DiscoverPorts.wire_byte(),
+            Command::DiscoverPorts.wire_byte(),
+            Command::DiscoverPorts.wire_byte(),
             Command::Read.wire_byte(),
         ],
         "three asks, then the read; and no BOOTSTRAP, because the wait found a gadget"
@@ -698,10 +712,10 @@ fn a_target_that_leaves_the_bus_mid_reenumeration_is_still_waited_for() -> TestR
     assert_eq!(
         commands,
         vec![
-            Command::Discover.wire_byte(),
-            Command::Discover.wire_byte(),
-            Command::Discover.wire_byte(),
-            Command::Discover.wire_byte(),
+            Command::DiscoverPorts.wire_byte(),
+            Command::DiscoverPorts.wire_byte(),
+            Command::DiscoverPorts.wire_byte(),
+            Command::DiscoverPorts.wire_byte(),
             Command::Read.wire_byte(),
         ],
         "four asks, then the read; and no BOOTSTRAP, because the wait found a gadget"
@@ -731,16 +745,17 @@ fn a_device_that_took_the_targets_row_is_not_bootstrapped_in_its_place() -> Test
     /// A row at an address of the caller's choosing, so a *different* device can hold the
     /// same position in a later listing.
     fn row_at(address: u8, stage: u8, variant: WireVariant) -> Vec<u8> {
-        DeviceEntry {
-            bus: 1,
-            address,
-            vendor: 0xA108,
-            product: 0xC309,
-            stage,
-            variant,
-        }
-        .encode()
-        .to_vec()
+        port_row(
+            DeviceEntry {
+                bus: 1,
+                address,
+                vendor: 0xA108,
+                product: 0xC309,
+                stage,
+                variant,
+            },
+            &[1, 1],
+        )
     }
 
     let polls = settle_polls()?;
@@ -930,7 +945,7 @@ fn rpc_cli_remote_list() -> TestResult {
             .requests
             .first()
             .map(|(command, payload)| (*command, payload.len())),
-        Some((Command::Discover.wire_byte(), 0)),
+        Some((Command::DiscoverPorts.wire_byte(), 0)),
         "DISCOVER carries no payload"
     );
     Ok(())
@@ -1947,7 +1962,7 @@ fn an_unknown_soc_refuses_with_the_two_ways_out() -> TestResult {
         transcript
             .requests
             .iter()
-            .all(|(command, _)| *command == Command::Discover.wire_byte()),
+            .all(|(command, _)| *command == Command::DiscoverPorts.wire_byte()),
         "nothing but DISCOVER may go out while the target is unresolved"
     );
     assert_eq!(
@@ -2067,7 +2082,7 @@ fn rpc_auth_handshake_precedes_the_first_command() -> TestResult {
     assert_eq!(transcript.token.as_deref(), Some(&b"hunter2"[..]));
     assert_eq!(
         transcript.requests.first().map(|(command, _)| *command),
-        Some(Command::Discover.wire_byte())
+        Some(Command::DiscoverPorts.wire_byte())
     );
     Ok(())
 }
@@ -2459,7 +2474,7 @@ fn a_debug_run_asks_the_daemon_to_narrate_before_anything_else() -> TestResult {
     let commands: Vec<u8> = transcript.requests.iter().map(|(command, _)| *command).collect();
     assert_eq!(
         commands,
-        vec![Command::Debug.wire_byte(), Command::Discover.wire_byte()],
+        vec![Command::Debug.wire_byte(), Command::DiscoverPorts.wire_byte()],
         "the ask goes first, once"
     );
     assert!(
@@ -2491,7 +2506,7 @@ fn a_daemon_that_predates_the_narration_is_a_note_not_a_failure() -> TestResult 
     let commands: Vec<u8> = transcript.requests.iter().map(|(command, _)| *command).collect();
     assert_eq!(
         commands,
-        vec![Command::Debug.wire_byte(), Command::Discover.wire_byte()]
+        vec![Command::Debug.wire_byte(), Command::DiscoverPorts.wire_byte()]
     );
     Ok(())
 }
@@ -2721,7 +2736,7 @@ fn a_daemon_without_loaders_is_sent_the_variants_pair() -> TestResult {
     assert_eq!(
         commands,
         vec![
-            Command::Discover.wire_byte(),
+            Command::DiscoverPorts.wire_byte(),
             Command::Info.wire_byte(),
             Command::Bootstrap.wire_byte()
         ]
@@ -2793,7 +2808,7 @@ fn a_custom_pair_is_sent_without_asking() -> TestResult {
     let commands: Vec<u8> = transcript.requests.iter().map(|(command, _)| *command).collect();
     assert_eq!(
         commands,
-        vec![Command::Discover.wire_byte(), Command::Bootstrap.wire_byte()]
+        vec![Command::DiscoverPorts.wire_byte(), Command::Bootstrap.wire_byte()]
     );
     Ok(())
 }
@@ -2883,7 +2898,7 @@ fn an_image_over_the_daemons_limit_is_refused_before_the_erase() -> TestResult {
     assert!(message.contains("nothing was erased"), "{message}");
     assert_eq!(
         commands_of(&transcript),
-        vec![Command::Discover.wire_byte(), Command::Info.wire_byte()],
+        vec![Command::DiscoverPorts.wire_byte(), Command::Info.wire_byte()],
         "no WRITE, so no erase"
     );
     Ok(())
@@ -2928,7 +2943,7 @@ fn the_erase_rides_the_write_when_the_daemon_checks_first() -> TestResult {
     assert_eq!(
         commands_of(&transcript),
         vec![
-            Command::Discover.wire_byte(),
+            Command::DiscoverPorts.wire_byte(),
             Command::Info.wire_byte(),
             Command::Write.wire_byte()
         ]
@@ -2968,11 +2983,198 @@ fn a_daemon_that_cannot_erase_first_gets_the_two_commands() -> TestResult {
     assert_eq!(
         commands_of(&transcript),
         vec![
-            Command::Discover.wire_byte(),
+            Command::DiscoverPorts.wire_byte(),
             Command::Info.wire_byte(),
             Command::Write.wire_byte(),
             Command::Write.wire_byte()
         ]
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `--usb-port`.
+// ---------------------------------------------------------------------------
+
+/// A `DISCOVER_PORTS` payload from `(address, stage, port)` rows, all on bus 1.
+fn ported(rows: &[(u8, u8, &[u8])]) -> Vec<u8> {
+    let t31x = WireVariant::from_name("t31x").unwrap_or(WireVariant::UNKNOWN);
+    rows.iter()
+        .flat_map(|&(address, stage, port)| {
+            port_row(
+                DeviceEntry {
+                    bus: 1,
+                    address,
+                    vendor: 0xA108,
+                    product: 0xC309,
+                    stage,
+                    variant: t31x,
+                },
+                port,
+            )
+        })
+        .collect()
+}
+
+/// `-l` over a daemon that reports ports shows the Port column.
+#[test]
+fn the_listing_shows_each_devices_port() -> TestResult {
+    let daemon = FakeDaemon::start(
+        false,
+        vec![vec![Step::Ok(ported(&[(7, 0, &[1, 2, 1, 4]), (9, 2, &[1, 3])]))]],
+    )?;
+    let outcome = drive(&plan_for(daemon.port(), &["-l"])?);
+    assert!(outcome.result.is_ok(), "{:?}", outcome.refusal());
+    assert!(outcome.out.contains("Port"), "{}", outcome.out);
+    assert!(
+        outcome.out.contains("1-1.2.1.4") && outcome.out.contains("1-1.3"),
+        "{}",
+        outcome.out
+    );
+    Ok(())
+}
+
+/// A daemon that predates `DISCOVER_PORTS` is asked the old question on the same
+/// connection, and its table has no Port column.
+#[test]
+fn an_old_daemon_is_listed_without_ports() -> TestResult {
+    let daemon = FakeDaemon::start(
+        false,
+        vec![
+            vec![Step::Fail("unknown command".to_owned())],
+            vec![Step::Ok(t31x_bootrom_legacy()?)],
+        ],
+    )?;
+    let outcome = drive(&plan_for(daemon.port(), &["-l"])?);
+    let transcript = daemon.transcript()?;
+    assert!(outcome.result.is_ok(), "{:?}", outcome.refusal());
+    assert!(!outcome.out.contains("Port"), "{}", outcome.out);
+    assert!(outcome.out.contains("bootrom"), "{}", outcome.out);
+    assert_eq!(
+        commands_of(&transcript),
+        vec![Command::DiscoverPorts.wire_byte(), Command::Discover.wire_byte()]
+    );
+    Ok(())
+}
+
+fn t31x_bootrom_legacy() -> Result<Vec<u8>, &'static str> {
+    Ok(DeviceEntry {
+        bus: 1,
+        address: 7,
+        vendor: 0xA108,
+        product: 0xC309,
+        stage: 0,
+        variant: WireVariant::from_name("t31x").ok_or("t31x has a wire name")?,
+    }
+    .encode()
+    .to_vec())
+}
+
+/// `--usb-port` against a daemon that cannot report ports is refused, not guessed at.
+#[test]
+fn a_port_against_an_old_daemon_is_refused() -> TestResult {
+    let daemon = FakeDaemon::start(
+        false,
+        vec![
+            vec![Step::Fail("unknown command".to_owned())],
+            vec![Step::Ok(t31x_bootrom_legacy()?)],
+        ],
+    )?;
+    let outcome = drive(&plan_for(daemon.port(), &["-b", "--usb-port", "1-1.2"])?);
+    let transcript = daemon.transcript()?;
+    let (message, code) = outcome.refusal()?;
+    assert!(message.contains("predates USB-port selection"), "{message}");
+    assert_eq!(code, DEVICE);
+    assert!(!commands_of(&transcript).contains(&Command::Bootstrap.wire_byte()));
+    Ok(())
+}
+
+/// Two boards: the bootstrap is sent with the position of the one on the named port.
+#[test]
+fn a_port_names_the_row_it_is_plugged_in_at() -> TestResult {
+    let scratch = Scratch::new("remote-port-row")?;
+    scratch.loader_tree(tdfu_core::model::Variant::T31x)?;
+    let root = scratch.root().display().to_string();
+    for (port, position) in [("1-1.2", 0_u8), ("1-1.3", 1_u8)] {
+        let daemon = FakeDaemon::start(
+            false,
+            vec![
+                vec![Step::Ok(ported(&[(7, 0, &[1, 2]), (8, 0, &[1, 3])]))],
+                info_with(tdfu_proto::Loaders::Absent),
+                vec![Step::Ok(ok())],
+            ],
+        )?;
+        let plan = plan_for(daemon.port(), &["-b", "--usb-port", port, "--firmware-dir", &root])?;
+        let outcome = drive(&plan);
+        let transcript = daemon.transcript()?;
+        assert!(outcome.result.is_ok(), "{port}: {:?}", outcome.refusal());
+        let (command, payload) = transcript.requests.last().ok_or("no bootstrap")?;
+        assert_eq!(*command, Command::Bootstrap.wire_byte());
+        assert_eq!(payload.first(), Some(&position), "{port} is row {position}");
+    }
+    Ok(())
+}
+
+/// No device at the port: refused with what is there, and nothing is sent to a device.
+#[test]
+fn a_port_with_no_device_is_refused_naming_the_ports_present() -> TestResult {
+    let daemon = FakeDaemon::start(false, vec![vec![Step::Ok(ported(&[(7, 0, &[1, 2])]))]])?;
+    let outcome = drive(&plan_for(daemon.port(), &["-b", "--usb-port", "1-1.9"])?);
+    let transcript = daemon.transcript()?;
+    let (message, code) = outcome.refusal()?;
+    assert!(message.contains("nothing is plugged in at USB port 1-1.9"), "{message}");
+    assert!(message.contains("1-1.2 (bootrom)"), "{message}");
+    assert_eq!(code, DEVICE);
+    assert_eq!(commands_of(&transcript), vec![Command::DiscoverPorts.wire_byte()]);
+    Ok(())
+}
+
+/// **Re-enumeration is followed.** After the bootstrap the same port holds a gadget at
+/// another position (the other board's row moved ahead of it); the next command names the
+/// new position, not the old one.
+#[test]
+fn a_port_is_followed_through_the_reenumeration() -> TestResult {
+    let scratch = Scratch::new("remote-port-follow")?;
+    scratch.loader_tree(tdfu_core::model::Variant::T31x)?;
+    let root = scratch.root().display().to_string();
+    let daemon = FakeDaemon::start(
+        false,
+        vec![
+            // Our board is row 1, behind another bootrom.
+            vec![Step::Ok(ported(&[(7, 0, &[1, 2]), (8, 0, &[1, 3])]))],
+            info_with(tdfu_proto::Loaders::Absent),
+            vec![Step::Ok(ok())],
+            // The port is empty for a moment, then holds a gadget, now at row 0.
+            vec![Step::Ok(ported(&[(7, 0, &[1, 2])]))],
+            vec![Step::Ok(ported(&[(11, 2, &[1, 3]), (7, 0, &[1, 2])]))],
+            vec![Step::Ok(Vec::new())],
+        ],
+    )?;
+    let plan = plan_for(
+        daemon.port(),
+        &["-b", "--reboot", "--usb-port", "1-1.3", "--firmware-dir", &root],
+    )?;
+    let outcome = drive(&plan);
+    let transcript = daemon.transcript()?;
+    assert!(outcome.result.is_ok(), "{:?}", outcome.refusal());
+    let sent: Vec<(u8, Vec<u8>)> = transcript
+        .requests
+        .iter()
+        .filter(|(command, _)| *command == Command::Bootstrap.wire_byte() || *command == Command::Reboot.wire_byte())
+        .cloned()
+        .collect();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0].1.first(), Some(&1), "bootstrapped row 1");
+    assert_eq!(
+        sent[1],
+        (Command::Reboot.wire_byte(), vec![0]),
+        "rebooted the gadget now at row 0"
+    );
+    assert_eq!(
+        outcome.slept.len(),
+        1,
+        "waited once for the port to come back: {:?}",
+        outcome.slept
     );
     Ok(())
 }

@@ -21,7 +21,8 @@
 //! | `--cpu <variant>` | same, resolved at parse time (see [`parse_cpu`]) |
 //! | `--spl <file>`, `--uboot <file>`, `--firmware-dir <dir>` | same |
 //! | `--alt <name\|num>` | same, bounded (see [`parse_alt`]) |
-//! | `--host <addr>`, `--port <port>`, `--token <secret>` | same |
+//! | `--host <addr>`, `--port <port>`, `--token <secret>` | same; `--port` also takes a USB path |
+//! | (none) | `--usb-port <path>`: select by USB port, not list position |
 //!
 //! Two entries in that table are easy to get wrong, and both were checked against the C
 //! rather than assumed:
@@ -49,6 +50,7 @@ use clap::{ArgAction, Parser};
 use tdfu_core::model::{AltSel, MAX_ALTS, Variant};
 
 use crate::plan::{Action, BootstrapTrigger, Images, Plan, PlanError, Remote, Target};
+use crate::usbport::UsbPort;
 
 /// The default remote port, from the one place that defines it.
 ///
@@ -117,7 +119,6 @@ pub struct Cli {
         short = 'i',
         long = "index",
         value_name = "NUM",
-        default_value_t = 0,
         value_parser = parse_index,
         // `-i -1` must reach `parse_index` and be told what the range is, rather than
         // being refused by `clap` as an unexpected argument. The C refuses a negative
@@ -126,7 +127,21 @@ pub struct Cli {
         action = ArgAction::Set,
         overrides_with = "index"
     )]
-    pub index: u8,
+    pub index: Option<u8>,
+
+    /// Select the device by the USB port it is plugged into, as the Port column of `-l`
+    /// shows it (`2-1.2.1.4`), instead of by list position. The position changes as boards
+    /// come and go; the port does not, and it is followed through the bootrom to
+    /// U-Boot re-enumeration.
+    #[arg(
+        long = "usb-port",
+        value_name = "PATH",
+        value_parser = parse_usb_port,
+        conflicts_with = "index",
+        action = ArgAction::Set,
+        overrides_with = "usb_port"
+    )]
+    pub usb_port: Option<UsbPort>,
 
     /// DFU alt-setting to target, by name or decimal number.
     #[arg(long = "alt", value_name = "NAME|NUM", value_parser = parse_alt, action = ArgAction::Set, overrides_with = "alt")]
@@ -173,7 +188,8 @@ pub struct Cli {
     )]
     pub host: Option<HostArg>,
 
-    /// Port of the remote daemon (default 5050).
+    /// Port of the remote daemon (default 5050). A value shaped like a USB port path
+    /// (`2-1.2.1.4`) is `--usb-port`'s instead, so `--port 2-1.2.1.4` selects a device.
     //
     // `Option<u16>` rather than a defaulted `u16`, so that "not given" survives to
     // `Cli::remote`: with a default baked in, `self.port != DEFAULT_PORT` was the only
@@ -185,12 +201,12 @@ pub struct Cli {
     #[arg(
         long = "port",
         value_name = "PORT",
-        value_parser = parse_port,
+        value_parser = parse_port_or_usb,
         allow_negative_numbers = true,
         action = ArgAction::Set,
         overrides_with = "port"
     )]
-    pub port: Option<u16>,
+    pub port: Option<PortArg>,
 
     /// Auth token for the remote daemon.
     #[arg(long = "token", value_name = "SECRET", action = ArgAction::Set, overrides_with = "token")]
@@ -296,6 +312,30 @@ fn parse_size(raw: &str) -> Result<u64, String> {
     Ok(size)
 }
 
+/// What `--port` was given: the daemon's TCP port, or a USB port path naming a device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortArg {
+    /// `--port 5051`.
+    Tcp(u16),
+    /// `--port 2-1.2.1.4`.
+    Usb(UsbPort),
+}
+
+/// `--port`: a number is the daemon's TCP port; anything shaped like `bus-port.port` is a
+/// USB port path.
+fn parse_port_or_usb(raw: &str) -> Result<PortArg, String> {
+    if UsbPort::looks_like(raw) {
+        raw.parse().map(PortArg::Usb)
+    } else {
+        parse_port(raw).map(PortArg::Tcp)
+    }
+}
+
+/// `--usb-port`: a path in the shape `-l` prints.
+fn parse_usb_port(raw: &str) -> Result<UsbPort, String> {
+    raw.parse()
+}
+
 /// `--port`: a real port, never zero.
 ///
 /// The C uses `atoi`, so its daemon turned `-p abc` into port 0 and bound an ephemeral
@@ -383,13 +423,44 @@ impl Cli {
         let actions = self.actions()?;
         let images = self.images()?;
 
+        let usb_port = self.usb_port()?;
         let target = Target {
-            index: self.index,
+            index: self.index.unwrap_or(0),
+            usb_port,
             alt: self.alt.unwrap_or(AltSel::Default),
             cpu: self.cpu,
             size: self.size,
         };
         Plan::new(actions, target, images, remote, self.wait, self.debug)
+    }
+
+    /// The device chosen by USB port, from `--usb-port` or a `--port` that holds a path.
+    fn usb_port(&self) -> Result<Option<UsbPort>, PlanError> {
+        let from_port = match &self.port {
+            Some(PortArg::Usb(path)) => Some(path.clone()),
+            _ => None,
+        };
+        let chosen = match (self.usb_port.clone(), from_port) {
+            (Some(one), Some(other)) if one != other => {
+                return Err(PlanError::TwoUsbPorts {
+                    first: one.to_string(),
+                    second: other.to_string(),
+                });
+            }
+            (one, other) => one.or(other),
+        };
+        if chosen.is_some() && self.index.is_some() {
+            return Err(PlanError::PortAndIndex);
+        }
+        Ok(chosen)
+    }
+
+    /// The daemon's TCP port, when `--port` named one.
+    const fn tcp_port(&self) -> Option<u16> {
+        match self.port {
+            Some(PortArg::Tcp(port)) => Some(port),
+            _ => None,
+        }
     }
 
     /// `--host`/`--port`/`--token`, and the rule that they go together.
@@ -402,7 +473,7 @@ impl Cli {
             //
             // `is_some()`, not a comparison against the default: `--port 5050` is a
             // `--port` that was given, and refusing it is the whole rule.
-            if self.port.is_some() {
+            if self.tcp_port().is_some() {
                 return Err(PlanError::RemoteOptionWithoutHost { option: "--port" });
             }
             if self.token.is_some() {
@@ -415,7 +486,7 @@ impl Cli {
         // daemon's own loaders were uploaded while the operator believed they had chosen
         // others; a daemon that has a tree refuses it at the bootstrap instead, which is
         // the first moment this client can know which kind it is talking to.
-        let port = match (in_host, self.port) {
+        let port = match (in_host, self.tcp_port()) {
             (Some(host), Some(flag)) if host != flag => return Err(PlanError::TwoPorts { host, flag }),
             (Some(port), _) | (None, Some(port)) => port,
             // The default is resolved here rather than by clap, so that "given" is still
@@ -575,7 +646,7 @@ impl Cli {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, DEFAULT_PORT, Parser as _};
+    use super::{Cli, DEFAULT_PORT, Parser as _, PortArg};
     use crate::plan::{Action, BootstrapTrigger, PlanError};
     use clap::CommandFactory as _;
     use tdfu_core::model::{AltSel, MAX_ALTS, Variant};
@@ -717,7 +788,7 @@ mod tests {
         // loop does.
         let cli = parse(&["-w", "first.bin", "-w", "second.bin", "-i", "1", "-i", "2"])?;
         assert_eq!(cli.write, Some(std::path::PathBuf::from("second.bin")));
-        assert_eq!(cli.index, 2);
+        assert_eq!(cli.index, Some(2));
         assert_eq!(parse(&["--cpu", "t20", "--cpu", "t31x"])?.cpu, Some(Variant::T31x));
         Ok(())
     }
@@ -756,7 +827,7 @@ mod tests {
     /// A tool that silently retargets a flash is the one thing this must never do.
     #[test]
     fn fe_cli_an_index_that_would_wrap_is_refused() -> TestResult {
-        assert_eq!(parse(&["-l", "-i", "255"])?.index, 255);
+        assert_eq!(parse(&["-l", "-i", "255"])?.index, Some(255));
         for wrapping in ["256", "512", "-1", "4294967296", "abc"] {
             let rendered = refusal(&["-l", "-i", wrapping]);
             assert!(
@@ -816,7 +887,10 @@ mod tests {
     #[test]
     fn a_number_that_cannot_mean_what_was_typed_is_refused() -> TestResult {
         assert_eq!(parse(&["-l"])?.port, None, "no --port is no --port, not 5050");
-        assert_eq!(parse(&["--host", "h", "--port", "5051"])?.port, Some(5051));
+        assert_eq!(
+            parse(&["--host", "h", "--port", "5051"])?.port,
+            Some(PortArg::Tcp(5051))
+        );
         for bad in ["abc", "0", "70000"] {
             let rendered = refusal(&["--host", "h", "--port", bad]);
             assert!(rendered.contains("--port"), "--port {bad}: {rendered:?}");
@@ -1109,6 +1183,60 @@ mod tests {
         // `-l` is the one thing it composes with: two read-only reports.
         let both = parse(&["-l", "--diag"])?.into_plan()?;
         assert_eq!(both.actions, vec![Action::List, Action::Diag]);
+        Ok(())
+    }
+
+    /// `--usb-port`, and `--port` with a path in it, name the device by where it is
+    /// plugged in; `--port <number>` stays the daemon's TCP port.
+    #[test]
+    fn a_usb_port_selects_by_port_and_a_number_stays_the_tcp_port() -> TestResult {
+        let plan = parse(&["-b", "--usb-port", "2-1.2.1.4"])?.into_plan()?;
+        assert_eq!(
+            plan.target.usb_port.map(|port| port.to_string()).as_deref(),
+            Some("2-1.2.1.4")
+        );
+
+        let by_port = parse(&["--host", "h", "--port", "2-1.2.1.4", "-b"])?.into_plan()?;
+        assert_eq!(
+            by_port.target.usb_port.map(|port| port.to_string()).as_deref(),
+            Some("2-1.2.1.4")
+        );
+        assert_eq!(
+            by_port.remote.map(|remote| remote.port),
+            Some(DEFAULT_PORT),
+            "not a TCP port"
+        );
+
+        let both = parse(&["--host", "h", "--port", "5051", "--usb-port", "2-1.4", "-b"])?.into_plan()?;
+        assert_eq!(both.remote.map(|remote| remote.port), Some(5051));
+        assert_eq!(
+            both.target.usb_port.map(|port| port.to_string()).as_deref(),
+            Some("2-1.4")
+        );
+
+        assert_eq!(parse(&["-b"])?.into_plan()?.target.usb_port, None);
+        Ok(())
+    }
+
+    /// Two ways of choosing a device, or two different ports, are refused.
+    #[test]
+    fn a_usb_port_and_an_index_are_not_both_accepted() -> TestResult {
+        assert!(refusal(&["-b", "--usb-port", "2-1.4", "-i", "1"]).contains("cannot be used with"));
+        assert_eq!(
+            parse(&["-b", "--host", "h", "--port", "2-1.4", "-i", "1"])?.into_plan(),
+            Err(PlanError::PortAndIndex)
+        );
+        assert!(matches!(
+            parse(&["-b", "--host", "h", "--port", "2-1.4", "--usb-port", "2-1.5"])?.into_plan(),
+            Err(PlanError::TwoUsbPorts { .. })
+        ));
+        // A port path on its own, with no `--host`, is a local selection and not an
+        // orphaned remote option.
+        assert!(parse(&["-b", "--port", "2-1.4"])?.into_plan().is_ok());
+        assert!(parse(&["-b", "--port", "5051"])?.into_plan().is_err());
+        for bad in ["2-", "x-1", "2-1..3", "0-1"] {
+            assert!(refusal(&["-b", "--usb-port", bad]).contains("USB port path"), "{bad}");
+        }
         Ok(())
     }
 }

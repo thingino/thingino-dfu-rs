@@ -44,7 +44,7 @@ use std::io::Write;
 
 use tdfu_core::clock::Sleeper;
 use tdfu_core::model::{AltSel, Variant};
-use tdfu_proto::{DaemonInfo, DeviceEntry, ERASE_ALT, ERASE_TOKEN, Loaders, Request, WireVariant, crc32};
+use tdfu_proto::{DaemonInfo, DeviceEntry, ERASE_ALT, ERASE_TOKEN, Loaders, PortEntry, Request, WireVariant, crc32};
 
 use crate::exit::OpClass;
 use crate::images::Loaded;
@@ -53,6 +53,7 @@ use crate::remote::error::{Address, RemoteError};
 use crate::remote::wire::Client;
 use crate::render::Bar;
 use crate::run::{Failure, class_of};
+use crate::usbport::{self, UsbPort};
 use crate::wait;
 
 /// What each command is called in a message.
@@ -136,6 +137,9 @@ pub async fn run<C: Sleeper>(
         plan,
         loaded,
         devices: None,
+        ports: Vec::new(),
+        ports_supported: None,
+        reenumerating: false,
         chosen: Chosen::Operator,
         bar: Bar::new(),
         daemon_info: None,
@@ -178,6 +182,14 @@ struct Session<'a> {
     /// `/sys/bus/usb/devices/`). Dropped after a bootstrap, which is the one thing this
     /// client itself does that changes a device's stage.
     devices: Option<Vec<DeviceEntry>>,
+    /// The USB port path of each row of `devices`, in the same order; empty when the
+    /// daemon predates `CMD_DISCOVER_PORTS`.
+    ports: Vec<Vec<u8>>,
+    /// Does this daemon answer `CMD_DISCOVER_PORTS`? `None` until it has been asked.
+    ports_supported: Option<bool>,
+    /// A bootstrap has been sent and the device it acted on may not have come back yet:
+    /// resolving `--usb-port` waits for the port to have a device again.
+    reenumerating: bool,
     /// Which row of that listing this run is talking about. See [`Chosen`].
     chosen: Chosen,
     /// Where an operation's account of itself goes.
@@ -314,6 +326,9 @@ impl Session<'_> {
         out: &mut dyn Write,
         err: &mut dyn Write,
     ) -> Result<(), RemoteError> {
+        if !matches!(action, Action::List | Action::Verify) {
+            self.resolve_port(clock, err).await?;
+        }
         match action {
             Action::List => self.list(out, err),
             Action::Diag => self.diag(out, err),
@@ -335,7 +350,7 @@ impl Session<'_> {
     fn list(&mut self, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), RemoteError> {
         let at = self.at.clone();
         let entries = self.discover(err)?.to_vec();
-        table::render(&at, &entries, out)
+        table::render(&at, &entries, &self.ports, out)
             .and_then(|()| out.flush())
             .map_err(|source| RemoteError::file("cannot write the device list to stdout", &source))
     }
@@ -379,6 +394,13 @@ impl Session<'_> {
     ) -> Result<(), RemoteError> {
         let index = self.wire_index()?;
         let entry = self.settle(index, clock, err).await?;
+        // By port the row may have moved while the device re-enumerated, and `settle`'s
+        // listing is the one the daemon now holds.
+        let index = if self.plan.target.usb_port.is_some() {
+            self.wire_index()?
+        } else {
+            index
+        };
         // From here the wire's number means **this row**: the position the device held in
         // the listing the daemon is holding for this connection. Every command after this
         // one names it, and a `CMD_DISCOVER` that replaced that listing would have to find
@@ -426,6 +448,7 @@ impl Session<'_> {
         self.send_and_finish(&Request::Bootstrap { index, variant, blobs }, doing::BOOTSTRAP, err)?;
         // The stage this device reports has just changed, so the cached answer is stale.
         self.devices = None;
+        self.reenumerating = true;
         self.say(
             &format!("The daemon has USB-booted device {index}; the DFU gadget is coming up."),
             err,
@@ -939,21 +962,131 @@ impl Session<'_> {
     // -----------------------------------------------------------------
 
     /// The daemon's device list, fetched at most once between bootstraps.
+    ///
+    /// Asked as `CMD_DISCOVER_PORTS` so each row carries its USB port; a daemon that
+    /// predates it refuses that as an unknown command, keeps the connection, and is asked
+    /// the old `CMD_DISCOVER` from then on, with no ports.
     fn discover(&mut self, err: &mut dyn Write) -> Result<&[DeviceEntry], RemoteError> {
         if self.devices.is_none() {
-            self.send(&Request::Discover, doing::LIST)?;
-            let payload = self.finish(doing::LIST, err)?;
-            let entries = DeviceEntry::decode_list(&payload).map_err(|source| {
-                RemoteError::protocol(format!(
-                    "the daemon at {} sent a device list this client cannot read: {source}",
-                    self.at
-                ))
-            })?;
+            let (entries, ports) = self.fetch_listing(err)?;
             tracing::debug!(devices = entries.len(), "discovered");
             self.devices = Some(entries);
+            self.ports = ports;
             self.reanchor();
         }
         Ok(self.devices.as_deref().unwrap_or_default())
+    }
+
+    fn fetch_listing(&mut self, err: &mut dyn Write) -> Result<(Vec<DeviceEntry>, Vec<Vec<u8>>), RemoteError> {
+        let unreadable = |at: &Address, source: tdfu_proto::ProtoError| {
+            RemoteError::protocol(format!(
+                "the daemon at {at} sent a device list this client cannot read: {source}"
+            ))
+        };
+        if self.ports_supported != Some(false) {
+            self.send(&Request::DiscoverPorts, doing::LIST)?;
+            match self.finish(doing::LIST, err) {
+                Ok(payload) => {
+                    let rows = PortEntry::decode_list(&payload).map_err(|source| unreadable(&self.at, source))?;
+                    self.ports_supported = Some(true);
+                    return Ok(rows.into_iter().map(|row| (row.entry, row.port)).unzip());
+                }
+                Err(RemoteError::Refused(message)) if message.ends_with(": unknown command") => {
+                    tracing::debug!("the daemon predates CMD_DISCOVER_PORTS");
+                    self.ports_supported = Some(false);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        self.send(&Request::Discover, doing::LIST)?;
+        let payload = self.finish(doing::LIST, err)?;
+        let entries = DeviceEntry::decode_list(&payload).map_err(|source| unreadable(&self.at, source))?;
+        Ok((entries, Vec::new()))
+    }
+
+    /// The row of the current listing that is plugged in at `port`.
+    fn position_of(&self, port: &UsbPort) -> Option<usize> {
+        let devices = self.devices.as_deref().unwrap_or_default();
+        devices
+            .iter()
+            .zip(&self.ports)
+            .position(|(entry, path)| port.is(entry.bus, path))
+    }
+
+    /// `--usb-port`: find the device by its port in a fresh listing, and make that row
+    /// the one this run is talking about, before an action names it on the wire.
+    ///
+    /// A fresh `CMD_DISCOVER_PORTS` each time is what makes the number safe: it replaces
+    /// the listing the daemon holds for this connection, the position sent next is a
+    /// position in that listing, and the daemon resolves it to the bus and port stored in
+    /// the row. After a bootstrap the device has a new address, and possibly a new
+    /// position, behind the same port, and the port is waited for.
+    ///
+    /// # Errors
+    /// A refusal when nothing is at that port (naming the ports that have a device), when
+    /// the daemon cannot report ports, or when what the port reports is not usable.
+    async fn resolve_port<C: Sleeper>(&mut self, clock: &C, err: &mut dyn Write) -> Result<(), RemoteError> {
+        let Some(port) = self.plan.target.usb_port.clone() else {
+            return Ok(());
+        };
+        let polls = if self.reenumerating { SETTLE_POLLS } else { 1 };
+        for attempt in 0..polls {
+            self.devices = None;
+            self.discover(err)?;
+            if self.ports_supported == Some(false) {
+                return Err(RemoteError::refusal(format!(
+                    "the daemon at {} predates USB-port selection (it has no CMD_DISCOVER_PORTS), so it cannot \
+                     tell which device is at {port}: update dfu-remote, or name the device with -i from its -l",
+                    self.at
+                )));
+            }
+            if let Some(position) = self.position_of(&port) {
+                let entry = self.devices.as_deref().unwrap_or_default()[position];
+                let index = u8::try_from(position).map_err(|_| {
+                    RemoteError::refusal(format!(
+                        "the device at {port} is row {position}, past what the wire can name"
+                    ))
+                })?;
+                self.chosen = Chosen::Row(Anchor {
+                    index,
+                    bus: entry.bus,
+                    address: entry.address,
+                });
+                self.reenumerating = false;
+                return Ok(());
+            }
+            if attempt + 1 < polls {
+                clock.sleep(wait::POLL_INTERVAL).await;
+            }
+        }
+        self.reenumerating = false;
+        let present = self
+            .devices
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .zip(&self.ports)
+            .map(|(entry, path)| {
+                format!(
+                    "{} ({})",
+                    usbport::describe(entry.bus, path),
+                    table::stage_name(entry.stage)
+                )
+            })
+            .collect::<Vec<_>>();
+        Err(RemoteError::refusal(if present.is_empty() {
+            format!(
+                "nothing is plugged in at USB port {port} on {}: no Ingenic devices on the daemon's bus: {}",
+                self.at,
+                crate::target::EMPTY_BUS_ADVICE
+            )
+        } else {
+            format!(
+                "nothing is plugged in at USB port {port} on {}; Ingenic devices are at: {}",
+                self.at,
+                present.join(", ")
+            )
+        }))
     }
 
     /// Find the chosen row again in a listing that has just replaced the one it came from.
@@ -968,13 +1101,16 @@ impl Session<'_> {
             Chosen::Operator => return,
             Chosen::Row(anchor) | Chosen::Gone(anchor) => anchor,
         };
-        let found = self
-            .devices
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .position(|entry| anchor.matches(*entry))
-            .and_then(|position| u8::try_from(position).ok());
+        let found = match &self.plan.target.usb_port {
+            Some(port) => self.position_of(port),
+            None => self
+                .devices
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .position(|entry| anchor.matches(*entry)),
+        }
+        .and_then(|position| u8::try_from(position).ok());
         self.chosen = found.map_or(Chosen::Gone(anchor), |index| Chosen::Row(Anchor { index, ..anchor }));
     }
 
@@ -1009,7 +1145,12 @@ impl Session<'_> {
     /// wrong on the **wire** is still an `Err`, so a daemon that dies mid-wait is reported
     /// rather than mistaken for a device that has not come back yet.
     fn lookup(&mut self, index: u8, err: &mut dyn Write) -> Result<Option<DeviceEntry>, RemoteError> {
-        Ok(self.discover(err)?.get(usize::from(index)).copied())
+        self.discover(err)?;
+        let position = match &self.plan.target.usb_port {
+            Some(port) => self.position_of(port),
+            None => Some(usize::from(index)),
+        };
+        Ok(position.and_then(|position| self.devices.as_deref().unwrap_or_default().get(position).copied()))
     }
 
     /// The row `-i` names, or a refusal that says how many rows there are.
