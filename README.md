@@ -138,6 +138,14 @@ The defences it does have:
   its own so a peer that keeps trickling bytes cannot hold the daemon for ever. `0`
   switches any of them off.
 
+Several clients can be connected at once, each on its own thread. One command at a time
+uses the USB bus: `-l`, the status query and `INFO` are answered at once however long
+another client's transfer runs (a listing taken meanwhile opens no device), and any other
+command waits up to 20 s and is then answered `busy: <command> from <client> for <n>s`.
+A client that closes its connection mid-command ends that command and frees the bus, and a
+command that makes no progress for 300 s ends the daemon with status 75 so a service
+manager with `Restart=on-failure` starts it again.
+
 The browser flasher's remote mode talks to the same daemon.
 
 ### The browser flasher
