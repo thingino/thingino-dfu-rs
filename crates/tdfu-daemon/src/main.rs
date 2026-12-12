@@ -99,8 +99,11 @@ async fn run(options: Options) -> ExitCode {
 
     let auth = std::sync::Arc::new(options.auth());
     let origins = std::sync::Arc::new(options.origins());
-    let state = DaemonState::new(NativeBackend, TokioClock, options.firmware_dir.clone());
-    if let Err(error) = tdfu_daemon::watchdog::spawn(state.gate(), tdfu_daemon::watchdog::STALL_LIMIT) {
+    let state =
+        DaemonState::new(NativeBackend, TokioClock, options.firmware_dir.clone()).with_queue_wait(options.queue_wait);
+    if let Some(limit) = options.stall
+        && let Err(error) = tdfu_daemon::watchdog::spawn(state.gate(), limit)
+    {
         eprintln!("dfu-remote: cannot start the watchdog: {error}");
         return ExitCode::FAILURE;
     }

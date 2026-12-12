@@ -59,6 +59,12 @@ pub struct Options {
     pub debug: bool,
     /// The deadlines. An addition, on by default.
     pub timeouts: Timeouts,
+    /// How long a command that needs the USB bus waits for another client's command
+    /// before it is answered "busy". An addition. Zero answers "busy" at once.
+    pub queue_wait: Duration,
+    /// How long a command may go without making progress before the daemon ends itself
+    /// so the service manager restarts it; `None` switches the watchdog off. An addition.
+    pub stall: Option<Duration>,
     /// Which browser origins may drive the daemon. An addition, and the only one that
     /// refuses something the C served: a page on an origin nobody named.
     pub origins: Origins,
@@ -73,6 +79,8 @@ impl Default for Options {
             token: None,
             debug: false,
             timeouts: Timeouts::DEFAULT,
+            queue_wait: crate::commands::state::QUEUE_WAIT,
+            stall: Some(crate::watchdog::STALL_LIMIT),
             origins: Origins::SHIPPED,
         }
     }
@@ -177,6 +185,13 @@ impl Options {
                 }
                 "--idle-timeout" => {
                     options.timeouts.idle = parse_timeout("--idle-timeout", &value("--idle-timeout")?)?;
+                }
+                "--queue-wait" => {
+                    options.queue_wait =
+                        parse_timeout("--queue-wait", &value("--queue-wait")?)?.unwrap_or(Duration::ZERO);
+                }
+                "--stall-timeout" => {
+                    options.stall = parse_timeout("--stall-timeout", &value("--stall-timeout")?)?;
                 }
                 "--allow-origin" => allowed_origins.push(value("--allow-origin")?),
                 "--allow-any-origin" => any_origin = true,
@@ -346,6 +361,10 @@ fn usage() -> String {
          \x20     --handshake-timeout <s>  Give up on a connection that says nothing (default: {handshake})\n\
          \x20     --read-timeout <s>       Give up after this long with no progress on a read or a write (default: {read})\n\
          \x20     --idle-timeout <s>       Close a connection idle this long between commands (default: {idle})\n\
+         \x20     --queue-wait <s>         Wait this long for the USB bus held by another client, then answer\n\
+         \x20                              busy (default: {queue}; 0 answers busy at once)\n\
+         \x20     --stall-timeout <s>      End the daemon when a command makes no progress this long, so the\n\
+         \x20                              service manager restarts it (default: {stall})\n\
          \n\
          A timeout of 0 switches that deadline off. All three are on by default, so one\n\
          client that connects and makes no progress cannot wedge every other client.\n",
@@ -354,6 +373,8 @@ fn usage() -> String {
         handshake = seconds(Timeouts::DEFAULT.handshake),
         read = seconds(Timeouts::DEFAULT.read),
         idle = seconds(Timeouts::DEFAULT.idle),
+        queue = crate::commands::state::QUEUE_WAIT.as_secs(),
+        stall = crate::watchdog::STALL_LIMIT.as_secs(),
     )
 }
 
@@ -534,6 +555,13 @@ mod tests {
         assert_eq!(options.timeouts.read, Some(Duration::from_secs(5)));
         assert_eq!(options.timeouts.handshake, Some(Duration::from_secs(1)));
 
+        let options = run(&["--queue-wait", "5", "--stall-timeout", "90"])?;
+        assert_eq!(options.queue_wait, Duration::from_secs(5));
+        assert_eq!(options.stall, Some(Duration::from_secs(90)));
+        let options = run(&["--queue-wait", "0", "--stall-timeout", "0"])?;
+        assert_eq!(options.queue_wait, Duration::ZERO);
+        assert_eq!(options.stall, None);
+
         // 0 is off, and asking for it is the only way to get the C's posture back.
         let options = run(&["--idle-timeout", "0"])?;
         assert_eq!(options.timeouts.idle, None);
@@ -694,6 +722,8 @@ mod tests {
             "--handshake-timeout",
             "--read-timeout",
             "--idle-timeout",
+            "--queue-wait",
+            "--stall-timeout",
             "--allow-origin",
             "--allow-any-origin",
         ] {
