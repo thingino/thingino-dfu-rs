@@ -449,6 +449,8 @@ pub async fn pump<W: Wire, T>(
 
 /// One step of [`pump_with`]'s loop.
 enum Step<T> {
+    /// The client has gone.
+    Gone(DaemonError),
     /// The operation finished.
     Done(T),
     /// There is progress to send.
@@ -478,14 +480,18 @@ pub async fn pump_with<W: Wire, T>(
     let attached = conn.logs_enabled_for(cmd) || conn.narrates();
     let mut pacing = Pacing::default();
     loop {
-        // Alive, and still wanted: a client that has gone ends the operation here, where
-        // the future is dropped and the device released, instead of after it.
-        conn.vigil()?;
         // One step: the future finished, or there is progress to flush, or the future
         // waits on its streams. It answers `Pending` only when the future is pending
         // with nothing to flush and nothing to serve, so the future's own waker is what
         // schedules the next poll — this does not spin.
         let step = poll_fn(|cx| {
+            // Alive, and still wanted. Looked at on **every** poll and not only between
+            // steps: an operation that is just waiting (the re-enumeration window)
+            // produces no step for as long as it waits, and a client that has gone
+            // must end it here, where the future is dropped and the device released.
+            if let Err(gone) = conn.vigil() {
+                return Poll::Ready(Step::Gone(gone));
+            }
             if !queue.is_empty() {
                 return Poll::Ready(Step::Flush);
             }
@@ -515,6 +521,7 @@ pub async fn pump_with<W: Wire, T>(
         }
 
         match step {
+            Step::Gone(gone) => return Err(gone),
             Step::Done(value) => {
                 // The last of a streamed reply, if the operation wrote one.
                 io.serve(conn).await?;
