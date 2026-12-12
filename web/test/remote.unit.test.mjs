@@ -287,7 +287,7 @@ test('the token rides in the header and the frame is the daemon\'s', async () =>
 
     const sent = seen.bodies[0];
     assert.equal(new DataView(sent.buffer).getUint32(0), MAGIC);
-    assert.equal(sent[4], 1, 'protocol version');
+    assert.equal(sent[4], 2, 'protocol version');
     assert.equal(sent[5], 0x01, 'CMD_DISCOVER');
     assert.equal(new DataView(sent.buffer).getUint32(6), 0, 'no payload');
 
