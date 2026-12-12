@@ -125,8 +125,15 @@ where
         let port = Port::of(descriptors);
         let identity = Identity::of(descriptors);
         let variant = match kind {
-            Some(Stage::Bootrom) if probe => detect(state, &device.id, &port, identity).await,
-            Some(Stage::Bootrom) => state.variants.get(&port, identity, false),
+            // A bootrom already measured is not poked again: the entry is keyed on the
+            // device number, so a bootrom that was reset has none, while one that a
+            // bootstrap has just started is still the device that was measured and may
+            // by now be running the loader, which a register read would disturb.
+            Some(Stage::Bootrom) => match state.variants.get(&port, identity, false) {
+                Some(known) => Some(known),
+                None if probe => detect(state, &device.id, &port, identity).await,
+                None => None,
+            },
             // A gadget is past the bootrom and cannot be re-probed for its SoC, so the
             // only honest answer is what was detected on **this** device on this bus and
             // port before it was bootstrapped, or nothing.
@@ -229,6 +236,26 @@ mod tests {
             // bus 1, addr 9, a108 BE, c309 BE, stage 2 (gadget), variant 0xFF.
             &[0x01, 0x09, 0xA1, 0x08, 0xC3, 0x09, 0x02, 0xFF]
         );
+        Ok(())
+    }
+
+    /// `-l` every couple of seconds must not touch a bootrom it has already identified.
+    #[test]
+    fn a_bootrom_is_detected_once_not_on_every_listing() -> TestResult {
+        let mut state = daemon(FakeBackend::new(vec![FakeBackend::bootrom(t23_regs())]));
+        for _ in 0..3 {
+            let mut conn = LoopbackConn::raw();
+            block_on(dispatch(&mut conn, &mut state, Command::Discover, &[]))?;
+            let sent = conn.sent();
+            let [Sent::Response(_, payload)] = sent.as_slice() else {
+                return Err("one response frame".into());
+            };
+            assert_eq!(
+                DeviceEntry::decode_list(payload)?[0].variant,
+                wire_variant(Variant::T23n)
+            );
+        }
+        assert_eq!(state.backend.opened().len(), 1, "opened once, for the first detection");
         Ok(())
     }
 

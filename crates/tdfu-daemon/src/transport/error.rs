@@ -215,8 +215,18 @@ impl DaemonError {
     /// A daemon logs a hang-up at `debug` and a protocol violation at `warn`; without
     /// this the accept loop has to match on variants it does not own.
     #[must_use]
-    pub const fn is_peer_gone(&self) -> bool {
-        matches!(self, Self::Truncated { .. } | Self::TimedOut { .. })
+    pub fn is_peer_gone(&self) -> bool {
+        match self {
+            Self::Truncated { .. } | Self::TimedOut { .. } => true,
+            // The socket check in `Wire::vigil`, and the write that follows a reset.
+            Self::Io(error) => matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+            ),
+            _ => false,
+        }
     }
 }
 

@@ -600,6 +600,7 @@ impl Gate {
         }
         *held = Some((command, peer.to_owned(), Instant::now()));
         crate::watchdog::beat();
+        tracing::debug!(?command, peer, "took the device");
         Ok(Permit { gate: Arc::clone(this) })
     }
 
@@ -622,7 +623,9 @@ pub struct Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        *locked(&self.gate.held) = None;
+        if let Some((command, peer, since)) = locked(&self.gate.held).take() {
+            tracing::debug!(?command, peer, took = ?since.elapsed(), "freed the device");
+        }
     }
 }
 
