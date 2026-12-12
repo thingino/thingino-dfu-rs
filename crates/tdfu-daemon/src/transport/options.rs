@@ -65,6 +65,11 @@ pub struct Options {
     /// How long a command may go without making progress before the daemon ends itself
     /// so the service manager restarts it; `None` switches the watchdog off. An addition.
     pub stall: Option<Duration>,
+    /// The largest image a write is accepted with, in bytes. An addition.
+    pub max_image: u32,
+    /// Where a write's image is held while it arrives, and a read's while it is sent.
+    /// `None` is the system temporary directory. An addition.
+    pub staging_dir: Option<PathBuf>,
     /// Which browser origins may drive the daemon. An addition, and the only one that
     /// refuses something the C served: a page on an origin nobody named.
     pub origins: Origins,
@@ -81,6 +86,8 @@ impl Default for Options {
             timeouts: Timeouts::DEFAULT,
             queue_wait: crate::commands::state::QUEUE_WAIT,
             stall: Some(crate::watchdog::STALL_LIMIT),
+            max_image: tdfu_proto::MAX_IMAGE,
+            staging_dir: None,
             origins: Origins::SHIPPED,
         }
     }
@@ -192,6 +199,30 @@ impl Options {
                 }
                 "--stall-timeout" => {
                     options.stall = parse_timeout("--stall-timeout", &value("--stall-timeout")?)?;
+                }
+                "--max-image" => {
+                    let text = value("--max-image")?;
+                    let bad = |why| OptionsError::BadValue {
+                        flag: "--max-image",
+                        value: text.clone(),
+                        why,
+                    };
+                    let mib: u32 = text.parse().map_err(|_| bad("not a whole number of MiB"))?;
+                    if mib == 0 || mib > tdfu_proto::MAX_IMAGE / (1024 * 1024) {
+                        return Err(bad("must be between 1 and 1024 MiB"));
+                    }
+                    options.max_image = mib * 1024 * 1024;
+                }
+                "--staging-dir" => {
+                    let dir = value("--staging-dir")?;
+                    if dir.is_empty() {
+                        return Err(OptionsError::BadValue {
+                            flag: "--staging-dir",
+                            value: dir,
+                            why: "an empty path names nothing",
+                        });
+                    }
+                    options.staging_dir = Some(PathBuf::from(dir));
                 }
                 "--allow-origin" => allowed_origins.push(value("--allow-origin")?),
                 "--allow-any-origin" => any_origin = true,
@@ -365,6 +396,12 @@ fn usage() -> String {
          \x20                              busy (default: {queue}; 0 answers busy at once)\n\
          \x20     --stall-timeout <s>      End the daemon when a command makes no progress this long, so the\n\
          \x20                              service manager restarts it (default: {stall})\n\
+         \n\
+         Writes:\n\
+         \x20     --max-image <MiB>        Refuse a write image larger than this (default: 1024)\n\
+         \x20     --staging-dir <dir>      Hold a write's image here while it arrives, and a read's while it\n\
+         \x20                              is sent (default: the system temporary directory). Needs room for\n\
+         \x20                              the largest image, in RAM if that is a tmpfs\n\
          \n\
          A timeout of 0 switches that deadline off. All three are on by default, so one\n\
          client that connects and makes no progress cannot wedge every other client.\n",
@@ -724,6 +761,8 @@ mod tests {
             "--idle-timeout",
             "--queue-wait",
             "--stall-timeout",
+            "--max-image",
+            "--staging-dir",
             "--allow-origin",
             "--allow-any-origin",
         ] {

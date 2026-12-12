@@ -34,6 +34,13 @@ pub struct DaemonInfo {
     pub version: Option<String>,
     /// Where its loaders come from.
     pub loaders: Option<Loaders>,
+    /// The largest image a `WRITE` may carry to this daemon, in bytes. Absent: the
+    /// protocol's own [`MAX_IMAGE`](crate::MAX_IMAGE).
+    pub max_image: Option<u64>,
+    /// Whether a `WRITE` with the erase-first flag is honoured as one operation: the
+    /// whole image received and checked before the erase. A daemon that streams an
+    /// image straight to the device cannot, and says `no`; absent reads as `no`.
+    pub erase_first: Option<bool>,
 }
 
 impl DaemonInfo {
@@ -43,7 +50,23 @@ impl DaemonInfo {
         Self {
             version: Some(version.into()),
             loaders: Some(loaders),
+            max_image: None,
+            erase_first: None,
         }
+    }
+
+    /// The same answer, saying whether erase-first writes are honoured.
+    #[must_use]
+    pub const fn with_erase_first(mut self, yes: bool) -> Self {
+        self.erase_first = Some(yes);
+        self
+    }
+
+    /// The same answer, naming the largest image this daemon takes.
+    #[must_use]
+    pub const fn with_max_image(mut self, bytes: u64) -> Self {
+        self.max_image = Some(bytes);
+        self
     }
 
     /// The payload: `version=…` and `loaders=…`, one per line. A value never carries a
@@ -60,6 +83,14 @@ impl DaemonInfo {
             out.push_str("loaders=");
             out.push_str(loaders.as_str());
             out.push('\n');
+        }
+        if let Some(max) = self.max_image {
+            out.push_str("max_image=");
+            out.push_str(&max.to_string());
+            out.push('\n');
+        }
+        if let Some(yes) = self.erase_first {
+            out.push_str(if yes { "erase_first=yes\n" } else { "erase_first=no\n" });
         }
         out.into_bytes()
     }
@@ -82,6 +113,8 @@ impl DaemonInfo {
                         _ => None,
                     };
                 }
+                "erase_first" => info.erase_first = Some(value == "yes"),
+                "max_image" => info.max_image = value.parse().ok(),
                 _ => {}
             }
         }
@@ -112,6 +145,20 @@ mod tests {
         assert_eq!(info.version.as_deref(), Some("9"));
         assert_eq!(DaemonInfo::decode(b"loaders=cloud\n").loaders, None);
         assert_eq!(DaemonInfo::decode(&[0xFF, 0xFE]), DaemonInfo::default());
+    }
+
+    /// The image limit rides along and a malformed one is skipped.
+    #[test]
+    fn the_image_limit_round_trips() {
+        let info = DaemonInfo::new("2", Loaders::Tree)
+            .with_max_image(1 << 30)
+            .with_erase_first(true);
+        assert_eq!(
+            info.encode(),
+            b"version=2\nloaders=tree\nmax_image=1073741824\nerase_first=yes\n"
+        );
+        assert_eq!(DaemonInfo::decode(&info.encode()), info);
+        assert_eq!(DaemonInfo::decode(b"max_image=lots\n").max_image, None);
     }
 
     /// A value cannot break out into a line of its own.

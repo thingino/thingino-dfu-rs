@@ -99,8 +99,14 @@ async fn run(options: Options) -> ExitCode {
 
     let auth = std::sync::Arc::new(options.auth());
     let origins = std::sync::Arc::new(options.origins());
-    let state =
-        DaemonState::new(NativeBackend, TokioClock, options.firmware_dir.clone()).with_queue_wait(options.queue_wait);
+    let mut state = DaemonState::new(NativeBackend, TokioClock, options.firmware_dir.clone())
+        .with_queue_wait(options.queue_wait)
+        .with_stream_above(SPOOL_ABOVE)
+        .with_spooled_writes()
+        .with_max_image(options.max_image);
+    if let Some(dir) = &options.staging_dir {
+        state = state.with_staging_dir(dir);
+    }
     if let Some(limit) = options.stall
         && let Err(error) = tdfu_daemon::watchdog::spawn(state.gate(), limit)
     {
@@ -127,6 +133,10 @@ async fn run(options: Options) -> ExitCode {
     }
     ExitCode::SUCCESS
 }
+
+/// A write image up to this size is held in memory; a larger one is received into a file
+/// first, so a 256 MiB or 1 GiB image costs no RAM and is checked before any erase.
+const SPOOL_ABOVE: u32 = 16 * 1024 * 1024;
 
 /// SIGINT and SIGTERM, as a **stream**, which is the C's `signal_handler`
 /// (`dfu-remote/main.c:89-98`), installed at `:1057` and `:1059`.

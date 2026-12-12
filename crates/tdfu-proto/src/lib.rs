@@ -29,20 +29,36 @@ pub mod variant;
 
 pub use crc::{Crc32, crc32};
 pub use error::ProtoError;
-pub use frame::{Command, HEADER_LEN, RequestHeader, ResponseHeader, Status, exceeds_payload_cap};
+pub use frame::{Command, HEADER_LEN, RequestHeader, ResponseHeader, Status, exceeds_payload_cap, exceeds_request_cap};
 pub use info::{DaemonInfo, Loaders};
 pub use progress::ProgressBody;
-pub use request::{Blobs, DeviceEntry, ERASE_ALT, ERASE_TOKEN, Request};
+pub use request::{
+    Blobs, DeviceEntry, ERASE_ALT, ERASE_TOKEN, Request, WRITE_ERASE_FIRST, WRITE_VERIFY, split_write_flags,
+    write_flags,
+};
 pub use variant::WireVariant;
 
 /// `"TDFU"`.
 pub const MAGIC: u32 = 0x5444_4655;
 
-/// Protocol version 1.
-pub const VERSION: u8 = 1;
+/// Protocol version 2.
+///
+/// Version 2 changed what a `WRITE` may carry (an image up to [`MAX_IMAGE`], and an
+/// erase-first flag so `--erase -w` is one command the daemon can refuse whole). A
+/// version 1 peer that sent `--erase` then `-w` as two commands could erase a chip and
+/// only then learn the image does not fit, so the two versions refuse each other at the
+/// first frame, before anything touches a device.
+pub const VERSION: u8 = 2;
 
-/// 64 MiB, in both directions.
+/// 64 MiB, in both directions, for every command but `WRITE` requests and `READ` replies.
 pub const MAX_PAYLOAD: u32 = 64 * 1024 * 1024;
+
+/// The largest image one `WRITE` may carry: 1 GiB, the biggest SPI NAND in use.
+pub const MAX_IMAGE: u32 = 1024 * 1024 * 1024;
+
+/// The most a `WRITE` request's payload may announce: [`MAX_IMAGE`] plus its fields
+/// (two length-prefixed names of at most 255 bytes, the lengths, the CRC and the flags).
+pub const MAX_WRITE_PAYLOAD: u32 = MAX_IMAGE + 1024;
 
 /// The port the daemon binds by default.
 pub const DEFAULT_PORT: u16 = 5050;
@@ -95,7 +111,7 @@ mod tests {
     #[test]
     fn rpc_constants_are_the_frozen_ones() {
         assert_eq!(MAGIC.to_be_bytes(), *b"TDFU");
-        assert_eq!(VERSION, 1);
+        assert_eq!(VERSION, 2);
         assert_eq!(MAX_PAYLOAD, 67_108_864, "64 MiB");
         assert_eq!(ERROR_STRINGS.len(), 13);
         assert_eq!(ERROR_STRINGS[9], "Protocol error");

@@ -178,6 +178,7 @@ proptest! {
                 image,
                 crc32: crc,
                 verify,
+                erase_first: false,
             },
         ];
         for request in requests {
@@ -202,6 +203,7 @@ proptest! {
             image: image.clone(),
             crc32: 0,
             verify: None,
+            erase_first: false,
         };
         prop_assert_eq!(
             request.is_erase(),

@@ -202,6 +202,7 @@ fn rpc_write_layout() -> Result<(), ProtoError> {
             image: image.clone(),
             crc32: crc,
             verify: Some(true),
+            erase_first: false,
         },
         &[
             0x00, 0x00, // index, no variant
@@ -222,6 +223,7 @@ fn rpc_write_layout() -> Result<(), ProtoError> {
             image: Vec::new(),
             crc32: 0,
             verify: None,
+            erase_first: false,
         },
         &[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
     )?;
@@ -263,6 +265,7 @@ fn rpc_write_erase_token() -> Result<(), ProtoError> {
         image: image.to_vec(),
         crc32: crc32(image),
         verify: None,
+        erase_first: false,
     };
 
     assert!(erase(ERASE_ALT, ERASE_TOKEN).is_erase());
@@ -398,7 +401,7 @@ fn rpc_reboot_empty_ok() -> Result<(), ProtoError> {
     };
     assert_eq!(
         ok.encode(),
-        [b'T', b'D', b'F', b'U', 0x01, 0x00, 0x00, 0x00, 0x00, 0x00]
+        [b'T', b'D', b'F', b'U', 0x02, 0x00, 0x00, 0x00, 0x00, 0x00]
     );
     assert_eq!(ResponseHeader::decode(&ok.encode())?.payload_len, 0);
     Ok(())
@@ -441,7 +444,7 @@ fn a_command_frame_end_to_end() -> Result<(), ProtoError> {
     frame.extend_from_slice(&payload);
     assert_eq!(
         frame,
-        [b'T', b'D', b'F', b'U', 0x01, 0x07, 0x00, 0x00, 0x00, 0x01, 0x02]
+        [b'T', b'D', b'F', b'U', 0x02, 0x07, 0x00, 0x00, 0x00, 0x01, 0x02]
     );
 
     let decoded_header = RequestHeader::decode(&frame)?;
@@ -465,4 +468,43 @@ fn the_wire_verify_string_is_not_a_local_one() {
     let wire = verify_failed_message(0xAB);
     assert!(!wire.contains("0xab"), "lowercase hex is the local wording");
     assert_ne!(wire, ERROR_STRINGS[11], "the string is a third wording again");
+}
+
+/// The `WRITE` flags byte: bit 0 verify, bit 1 erase first, and a bit nobody defined is
+/// refused rather than ignored, because an ignored flag is how an erase gets skipped.
+#[test]
+fn the_write_flags_byte_carries_verify_and_erase_first() -> Result<(), ProtoError> {
+    let base = |verify, erase_first| Request::Write {
+        index: 0,
+        variant: Vec::new(),
+        alt: b"flash".to_vec(),
+        image: vec![1, 2],
+        crc32: 7,
+        verify,
+        erase_first,
+    };
+    for (verify, erase_first, byte) in [
+        (None, false, None),
+        (Some(false), false, Some(0_u8)),
+        (Some(true), false, Some(1)),
+        (Some(true), true, Some(3)),
+    ] {
+        let payload = base(verify, erase_first).encode()?;
+        assert_eq!(payload.last().copied().filter(|_| byte.is_some()), byte);
+        assert_eq!(Request::decode(Command::Write, &payload)?, base(verify, erase_first));
+    }
+    // Erase first with verify absent has no spelling of its own: the byte is present, so
+    // verify reads back as `Some(false)`.
+    let payload = base(None, true).encode()?;
+    assert_eq!(payload.last(), Some(&2));
+    assert_eq!(Request::decode(Command::Write, &payload)?, base(Some(false), true));
+
+    let mut bad = base(Some(true), false).encode()?;
+    let at = bad.len() - 1;
+    bad[at] = 0x04;
+    assert_eq!(
+        Request::decode(Command::Write, &bad),
+        Err(ProtoError::Malformed("unknown write flags"))
+    );
+    Ok(())
 }

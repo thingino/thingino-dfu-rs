@@ -623,7 +623,7 @@ mod tests {
         assert_eq!(Auth::parse_handshake_prefix(&bad_magic), Err(AuthReason::BadHandshake));
 
         let mut bad_version = prefix;
-        bad_version[4] = 2;
+        bad_version[4] = 1;
         assert_eq!(
             Auth::parse_handshake_prefix(&bad_version),
             Err(AuthReason::BadHandshake)

@@ -11,7 +11,7 @@
  */
 
 const MAGIC = 0x54444655; // "TDFU"
-const VERSION = 1;
+const VERSION = 2;
 export const DEFAULT_PORT = 5050;
 
 const CMD_DISCOVER = 0x01;

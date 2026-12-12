@@ -52,6 +52,11 @@ pub enum Request {
         /// Verify after writing. `None` is *absent*, which the C collapses with
         /// *present and zero*. Keeping them apart is strictly better, so it is kept.
         verify: Option<bool>,
+        /// Erase the whole flash first, once the daemon holds the whole image, has
+        /// checked it and has the device and the alt in hand. The point of one command
+        /// for both: a daemon that sees the erase alone cannot know the write behind it
+        /// will be refused.
+        erase_first: bool,
     },
     /// Read from `alt`. The response may exceed the payload cap and is streamed
     /// instead.
@@ -131,14 +136,15 @@ impl Request {
                 image,
                 crc32,
                 verify,
+                erase_first,
             } => {
                 out.push(*index);
                 push_u8_prefixed(&mut out, "variant", variant)?;
                 push_u8_prefixed(&mut out, "alt", alt)?;
                 push_u32_prefixed(&mut out, "image", image)?;
                 out.extend_from_slice(&crc32.to_be_bytes());
-                if let Some(verify) = verify {
-                    out.push(u8::from(*verify));
+                if verify.is_some() || *erase_first {
+                    out.push(write_flags(*verify, *erase_first));
                 }
             }
             Self::Read { index, variant, alt } => {
@@ -199,10 +205,10 @@ impl Request {
                 // The C tests the image and the CRC together (`dfu-remote/main.c:485`), so a
                 // payload that stops between them is "firmware data truncated" too.
                 let crc32 = reader.be32("firmware data truncated")?;
-                let verify = if reader.is_empty() {
-                    None
+                let (verify, erase_first) = if reader.is_empty() {
+                    (None, false)
                 } else {
-                    Some(reader.byte()? != 0)
+                    split_write_flags(reader.byte()?)?
                 };
                 Self::Write {
                     index,
@@ -211,6 +217,7 @@ impl Request {
                     image,
                     crc32,
                     verify,
+                    erase_first,
                 }
             }
             Command::Read => {
@@ -249,6 +256,37 @@ impl Request {
         matches!(self, Self::Write { alt, image, .. }
             if alt.as_slice() == ERASE_ALT && image.as_slice() == ERASE_TOKEN)
     }
+}
+
+/// `WRITE` flags bit 0: verify after writing.
+pub const WRITE_VERIFY: u8 = 1;
+/// `WRITE` flags bit 1: erase the whole flash first.
+pub const WRITE_ERASE_FIRST: u8 = 2;
+
+/// The trailing flags byte of a `WRITE`.
+#[must_use]
+pub const fn write_flags(verify: Option<bool>, erase_first: bool) -> u8 {
+    let mut flags = 0;
+    if matches!(verify, Some(true)) {
+        flags |= WRITE_VERIFY;
+    }
+    if erase_first {
+        flags |= WRITE_ERASE_FIRST;
+    }
+    flags
+}
+
+/// Read a `WRITE` flags byte: `(verify, erase_first)`. The byte is always present when
+/// this is called, so verify is `Some`. A bit this version does not define is refused:
+/// a flag that is silently ignored is how an erase gets skipped.
+///
+/// # Errors
+/// [`ProtoError::Malformed`] for an undefined bit.
+pub const fn split_write_flags(flags: u8) -> Result<(Option<bool>, bool), ProtoError> {
+    if flags & !(WRITE_VERIFY | WRITE_ERASE_FIRST) != 0 {
+        return Err(ProtoError::Malformed("unknown write flags"));
+    }
+    Ok((Some(flags & WRITE_VERIFY != 0), flags & WRITE_ERASE_FIRST != 0))
 }
 
 /// The alt name the whole-chip erase is addressed to (`dfu.h:73`).

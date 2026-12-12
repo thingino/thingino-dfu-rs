@@ -15,7 +15,7 @@ use core::time::Duration;
 
 use tdfu_daemon::auth::Auth;
 use tdfu_daemon::transport::{Conn, DaemonError, Incoming, Origins, Timeouts};
-use tdfu_proto::{Command, HEADER_LEN, MAGIC, MAX_PAYLOAD, ProgressBody, Status, VERSION};
+use tdfu_proto::{Command, HEADER_LEN, MAGIC, MAX_PAYLOAD, MAX_WRITE_PAYLOAD, ProgressBody, Status, VERSION};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -855,11 +855,20 @@ async fn a_clean_close_between_commands_is_not_a_failure() -> TestResult {
 /// connection ends.
 #[tokio::test]
 async fn rpc_oversize_payload_is_refused_and_the_connection_ends() -> TestResult {
+    // A WRITE carries an image and has its own, larger cap; every other command keeps 64 MiB.
+    for (command, len) in [
+        (Command::Write, MAX_WRITE_PAYLOAD + 1),
+        (Command::Bootstrap, MAX_PAYLOAD + 1),
+    ] {
+        oversize_ends_the_connection(command, len).await?;
+    }
+    Ok(())
+}
+
+async fn oversize_ends_the_connection(command: Command, len: u32) -> TestResult {
     let (address, server) = serve(Auth::open(), brisk(), 1, Reply::Plain);
     let mut client = TcpStream::connect(address).await?;
-    client
-        .write_all(&header_claiming(Command::Write.wire_byte(), MAX_PAYLOAD + 1))
-        .await?;
+    client.write_all(&header_claiming(command.wire_byte(), len)).await?;
 
     let (status, payload) = response(&mut client).await?;
     assert_eq!(status, Status::Error.wire_byte());

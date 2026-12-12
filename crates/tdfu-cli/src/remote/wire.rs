@@ -1051,10 +1051,10 @@ fn frame_of(request: &Request, doing: &str) -> Result<([u8; HEADER_LEN], Vec<u8>
         .encode()
         .map_err(|source| RemoteError::protocol(format!("this client cannot put {doing} on the wire: {source}")))?;
     let Ok(payload_len) = u32::try_from(payload.len()) else {
-        return Err(too_big(doing, payload.len()));
+        return Err(too_big(doing, payload.len(), request.command()));
     };
-    if exceeds_payload_cap(payload_len) {
-        return Err(too_big(doing, payload.len()));
+    if tdfu_proto::exceeds_request_cap(request.command().wire_byte(), payload_len) {
+        return Err(too_big(doing, payload.len(), request.command()));
     }
     let header = RequestHeader {
         command: request.command(),
@@ -1120,11 +1120,15 @@ fn resolve(at: &Address) -> Result<Vec<SocketAddr>, RemoteError> {
 /// sending it anyway trades a clear local message for `payload too large` and a dead
 /// socket. The arithmetic the user needs — how much of the cap the fields took — is in
 /// the message.
-fn too_big(doing: &str, len: usize) -> RemoteError {
-    RemoteError::protocol(format!(
-        "{doing} needs a {len}-byte payload and the wire's cap is {} bytes, \
-         so it cannot go through a daemon. Run this on the machine the camera is plugged into",
+fn too_big(doing: &str, len: usize, command: tdfu_proto::Command) -> RemoteError {
+    let cap = if command == tdfu_proto::Command::Write {
+        tdfu_proto::MAX_WRITE_PAYLOAD
+    } else {
         tdfu_proto::MAX_PAYLOAD
+    };
+    RemoteError::protocol(format!(
+        "{doing} needs a {len}-byte payload and the wire's cap is {cap} bytes, \
+         so it cannot go through a daemon. Run this on the machine the camera is plugged into"
     ))
 }
 
@@ -1689,7 +1693,7 @@ mod tests {
         let failure = outcome.err().ok_or("status 9 is not a response kind")?;
         assert!(
             failure.to_string().ends_with(
-                "answered the status request with response kind 9, which protocol version 1 does not define"
+                "answered the status request with response kind 9, which protocol version 2 does not define"
             ),
             "{failure}"
         );

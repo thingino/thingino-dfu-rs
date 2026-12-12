@@ -483,6 +483,8 @@ pub struct Seed {
     staging_dir: PathBuf,
     window: Window,
     stream_above: Option<u32>,
+    spool_writes: bool,
+    max_image: u32,
     read_staging: ReadStaging,
     variants: SharedVariants,
     queue_wait: Duration,
@@ -503,6 +505,8 @@ impl Seed {
             staging_dir: self.staging_dir.clone(),
             window: self.window,
             stream_above: self.stream_above,
+            spool_writes: self.spool_writes,
+            max_image: self.max_image,
             read_staging: self.read_staging,
             variants: self.variants.clone(),
             queue_wait: self.queue_wait,
@@ -720,6 +724,15 @@ pub struct DaemonState<B, C> {
     /// read their images from the socket as they go to the device. `None` reads every
     /// payload whole, which keeps a `WRITE`'s CRC check ahead of the flash it guards.
     pub stream_above: Option<u32>,
+    /// Receive a `WRITE` image larger than [`stream_above`](Self::stream_above) into a
+    /// file under [`staging_dir`](Self::staging_dir) before the device is touched, so
+    /// the whole image has arrived and its CRC has been checked when an erase-first
+    /// write begins. `false` writes it to the device as it arrives, which is all a
+    /// daemon with no filesystem can do and cannot erase first.
+    pub spool_writes: bool,
+    /// The largest image a `WRITE` is accepted with. Nothing a client sends can raise it
+    /// past [`tdfu_proto::MAX_IMAGE`].
+    pub max_image: u32,
     /// How `READ` learns the length of what it is about to send.
     pub read_staging: ReadStaging,
     /// The port → SoC memory.
@@ -745,6 +758,8 @@ impl<B, C> DaemonState<B, C> {
             staging_dir: std::env::temp_dir(),
             window: Window::default(),
             stream_above: None,
+            spool_writes: false,
+            max_image: tdfu_proto::MAX_IMAGE,
             read_staging: ReadStaging::File,
             variants: SharedVariants::default(),
             queue_wait: QUEUE_WAIT,
@@ -769,6 +784,8 @@ impl<B, C> DaemonState<B, C> {
             staging_dir: self.staging_dir.clone(),
             window: self.window,
             stream_above: self.stream_above,
+            spool_writes: self.spool_writes,
+            max_image: self.max_image,
             read_staging: self.read_staging,
             variants: self.variants.clone(),
             queue_wait: self.queue_wait,
@@ -870,6 +887,24 @@ impl<B, C> DaemonState<B, C> {
     #[must_use]
     pub const fn with_stream_above(mut self, limit: u32) -> Self {
         self.stream_above = Some(limit);
+        self
+    }
+
+    /// Spool `WRITE` images past the streaming threshold. See [`DaemonState::spool_writes`].
+    #[must_use]
+    pub const fn with_spooled_writes(mut self) -> Self {
+        self.spool_writes = true;
+        self
+    }
+
+    /// Refuse a `WRITE` image larger than `bytes` (never more than [`tdfu_proto::MAX_IMAGE`]).
+    #[must_use]
+    pub const fn with_max_image(mut self, bytes: u32) -> Self {
+        self.max_image = if bytes < tdfu_proto::MAX_IMAGE {
+            bytes
+        } else {
+            tdfu_proto::MAX_IMAGE
+        };
         self
     }
 

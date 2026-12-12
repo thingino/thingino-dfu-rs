@@ -1477,7 +1477,7 @@ fn an_unresolvable_host_is_not_a_refused_port() -> TestResult {
 #[test]
 fn a_daemon_of_another_version_says_so_in_one_line() -> TestResult {
     let mut header = tdfu_proto::MAGIC.to_be_bytes().to_vec();
-    header.push(2); // version 2
+    header.push(1); // the old protocol
     header.push(Status::Ok.wire_byte());
     header.extend_from_slice(&0_u32.to_be_bytes());
     let daemon = FakeDaemon::start(false, vec![vec![Step::Raw(header)]])?;
@@ -1490,7 +1490,7 @@ fn a_daemon_of_another_version_says_so_in_one_line() -> TestResult {
     assert_eq!(
         message,
         format!(
-            "the daemon at 127.0.0.1:{} speaks protocol version 2; this client speaks 1. \
+            "the daemon at 127.0.0.1:{} speaks protocol version 1; this client speaks 2. \
              The two are not interchangeable — update whichever is older",
             plan.remote.as_ref().map_or(0, |remote| remote.port)
         )
@@ -2841,5 +2841,138 @@ fn a_daemon_without_loaders_and_none_here_is_a_file_error() -> TestResult {
     assert!(message.contains("fetch-loaders"), "how to get them: {message}");
     assert_eq!(code, FILE);
     assert_eq!(transcript.requests.len(), 2, "no bootstrap went out");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `--erase -w`: nothing is erased for a write that cannot be taken.
+// ---------------------------------------------------------------------------
+
+/// `CMD_INFO`'s answer from a v2 daemon with the limits spelled out.
+fn info_limits(max_image: u64, erase_first: bool) -> Vec<Step> {
+    vec![Step::Ok(
+        tdfu_proto::DaemonInfo::new("test", tdfu_proto::Loaders::Tree)
+            .with_max_image(max_image)
+            .with_erase_first(erase_first)
+            .encode(),
+    )]
+}
+
+fn commands_of(transcript: &super::fake::Transcript) -> Vec<u8> {
+    transcript.requests.iter().map(|(command, _)| *command).collect()
+}
+
+/// **The incident.** An image the daemon would refuse never reaches the erase: the client
+/// asks the daemon its limit first and stops, so no `WRITE` of any kind goes out.
+#[test]
+fn an_image_over_the_daemons_limit_is_refused_before_the_erase() -> TestResult {
+    let scratch = Scratch::new("remote-too-big")?;
+    let image = scratch.write("fw.bin", &[0xA5; 8])?;
+    let daemon = FakeDaemon::start(
+        false,
+        vec![
+            vec![Step::Ok(discovered(2, WireVariant::UNKNOWN))],
+            info_limits(4, true),
+        ],
+    )?;
+    let plan = plan_for(daemon.port(), &["--erase", "-w", &image.display().to_string()])?;
+    let outcome = drive(&plan);
+    let transcript = daemon.transcript()?;
+    let (message, _) = outcome.refusal()?;
+    assert!(message.contains("takes at most 4"), "{message}");
+    assert!(message.contains("nothing was erased"), "{message}");
+    assert_eq!(
+        commands_of(&transcript),
+        vec![Command::Discover.wire_byte(), Command::Info.wire_byte()],
+        "no WRITE, so no erase"
+    );
+    Ok(())
+}
+
+/// The size the wire itself cannot carry is refused before there is a connection.
+#[test]
+fn an_image_no_daemon_could_take_is_refused_without_connecting() {
+    let refusal = super::image_too_big(
+        u64::from(tdfu_proto::MAX_IMAGE) + 1,
+        u64::from(tdfu_proto::MAX_IMAGE),
+        "the wire",
+    );
+    assert!(refusal.is_some_and(|error| error.to_string().contains("nothing was erased")));
+    assert!(
+        super::image_too_big(
+            u64::from(tdfu_proto::MAX_IMAGE),
+            u64::from(tdfu_proto::MAX_IMAGE),
+            "the wire"
+        )
+        .is_none()
+    );
+}
+
+/// A daemon that checks first gets the erase as a flag on the write: one `WRITE`.
+#[test]
+fn the_erase_rides_the_write_when_the_daemon_checks_first() -> TestResult {
+    let scratch = Scratch::new("remote-erase-flag")?;
+    let image = scratch.write("fw.bin", &[0xA5; 8])?;
+    let daemon = FakeDaemon::start(
+        false,
+        vec![
+            vec![Step::Ok(discovered(2, WireVariant::UNKNOWN))],
+            info_limits(1 << 30, true),
+            vec![Step::Ok(ok())],
+        ],
+    )?;
+    let plan = plan_for(daemon.port(), &["--erase", "-w", &image.display().to_string()])?;
+    let outcome = drive(&plan);
+    let transcript = daemon.transcript()?;
+    assert!(outcome.result.is_ok(), "{:?}", outcome.refusal());
+    assert_eq!(
+        commands_of(&transcript),
+        vec![
+            Command::Discover.wire_byte(),
+            Command::Info.wire_byte(),
+            Command::Write.wire_byte()
+        ]
+    );
+    let (_, payload) = transcript.requests.last().ok_or("no write")?;
+    assert_eq!(
+        payload.last(),
+        Some(&tdfu_proto::WRITE_ERASE_FIRST),
+        "the erase-first flag"
+    );
+    assert!(
+        !payload.windows(17).any(|window| window == tdfu_proto::ERASE_TOKEN),
+        "no separate wipe token went out"
+    );
+    Ok(())
+}
+
+/// A daemon that streams straight to the device cannot check first: the client keeps the
+/// two commands, after having checked the limit.
+#[test]
+fn a_daemon_that_cannot_erase_first_gets_the_two_commands() -> TestResult {
+    let scratch = Scratch::new("remote-erase-two")?;
+    let image = scratch.write("fw.bin", &[0xA5; 8])?;
+    let daemon = FakeDaemon::start(
+        false,
+        vec![
+            vec![Step::Ok(discovered(2, WireVariant::UNKNOWN))],
+            info_limits(1 << 30, false),
+            vec![Step::Ok(ok())],
+            vec![Step::Ok(ok())],
+        ],
+    )?;
+    let plan = plan_for(daemon.port(), &["--erase", "-w", &image.display().to_string()])?;
+    let outcome = drive(&plan);
+    let transcript = daemon.transcript()?;
+    assert!(outcome.result.is_ok(), "{:?}", outcome.refusal());
+    assert_eq!(
+        commands_of(&transcript),
+        vec![
+            Command::Discover.wire_byte(),
+            Command::Info.wire_byte(),
+            Command::Write.wire_byte(),
+            Command::Write.wire_byte()
+        ]
+    );
     Ok(())
 }

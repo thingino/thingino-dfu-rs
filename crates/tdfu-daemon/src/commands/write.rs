@@ -49,13 +49,14 @@ use tdfu_core::clock::Sleeper;
 use tdfu_core::model::AltSel;
 use tdfu_core::stream::{AsyncSink, AsyncSource};
 use tdfu_core::{Error, ops};
-use tdfu_proto::{Command, Crc32, Request, crc32, verify_failed_message};
+use tdfu_proto::{Command, Crc32, Request, crc32, split_write_flags, verify_failed_message};
 use tdfu_usb::LocalUsbBackend;
 
 use super::device::{Target, await_gadget};
 use super::fields::{Fields, Refusal};
 use super::report::{Intake, Io, Queue, pump, pump_with};
-use super::state::{Activity, DaemonState};
+use super::staging::Staged;
+use super::state::{Activity, Busy, DaemonState, Permit};
 use super::{Reply, Wire, parse_alt, run_whole, variant_field};
 use crate::errors::{DaemonError, wire_message};
 
@@ -83,11 +84,15 @@ where
         image,
         crc32: expected,
         verify,
+        erase_first,
     } = request
     else {
         return Ok(Reply::Error("unknown command".to_owned()));
     };
 
+    if let Some(refusal) = refuse_image(state, image.len() as u64) {
+        return Ok(refusal);
+    }
     if crc32(image) != *expected {
         return Ok(Reply::Error(CRC_MISMATCH.to_owned()));
     }
@@ -125,6 +130,15 @@ where
         Ok(gadget) => gadget,
         Err(failure) => return Ok(Reply::failed("write", &failure.into_error())),
     };
+
+    // Everything that can be refused has been: the image is here and checked, the device
+    // is a gadget, and it has the alt. Only now is anything erased.
+    if *erase_first {
+        if let Some(refusal) = erase_gadget(conn, state, &gadget.device, &queue, &mut sink, &busy).await? {
+            return Ok(refusal);
+        }
+        busy.switch(Activity::Writing);
+    }
 
     let written = pump(
         conn,
@@ -256,12 +270,45 @@ where
         Err(Refusal::Payload(message)) => return Ok(Reply::Error(message.to_owned())),
         Err(Refusal::Conn(error)) => return Err(error),
     };
+    if let Some(refusal) = refuse_image(state, u64::from(head.image_len)) {
+        return Ok(refusal);
+    }
+    // The device is taken only once the image has arrived: an upload still coming in
+    // must not hold the bus, and a refusal must not have waited for it.
     if state.stream_above.is_none_or(|limit| head.image_len <= limit) {
-        return run_whole(conn, state, Command::Write, fields.into_read()).await;
+        let Some(permit) = take_device(conn, state).await? else {
+            return Ok(Reply::Error(super::busy_message(state)));
+        };
+        let reply = run_whole(conn, state, Command::Write, fields.into_read()).await;
+        drop(permit);
+        return reply;
     }
     let (alt, _variant) = match parse_fields(&head.variant, &head.alt) {
         Ok(fields) => fields,
         Err(error) => return Ok(Reply::Error(wire_message(&error))),
+    };
+    if state.spool_writes {
+        return spooled(conn, state, &head, &alt).await;
+    }
+    direct(conn, state, &head, &alt).await
+}
+
+/// A write with no filesystem to hold the image: it goes to the device as it arrives.
+/// The device is taken first, and an erase cannot come first (it is the flag that
+/// arrives after the image, and is refused then).
+async fn direct<W, B, C>(
+    conn: &mut W,
+    state: &mut DaemonState<B, C>,
+    head: &Head,
+    alt: &AltSel,
+) -> Result<Reply, DaemonError>
+where
+    W: Wire,
+    B: LocalUsbBackend,
+    C: Sleeper,
+{
+    let Some(_permit) = take_device(conn, state).await? else {
+        return Ok(Reply::Error(super::busy_message(state)));
     };
 
     state.arm();
@@ -282,7 +329,7 @@ where
             &state.clock,
             state.window,
             &target,
-            Some(&alt),
+            Some(alt),
             &mut sink,
         ),
     )
@@ -309,7 +356,7 @@ where
             Command::Write,
             &queue,
             io,
-            ops::write_from(&gadget.device, &state.clock, &alt, image_len, &mut source, &mut sink),
+            ops::write_from(&gadget.device, &state.clock, alt, image_len, &mut source, &mut sink),
         )
         .await?
     };
@@ -317,17 +364,18 @@ where
         return Ok(failure_reply(&error));
     }
 
-    // The CRC and the optional verify byte follow the image.
-    let mut word = [0_u8; 4];
-    conn.payload(&mut word).await?;
-    let expected = u32::from_be_bytes(word);
-    let mut verify = [0_u8; 1];
-    let verify = if head.verify_follows {
-        conn.payload(&mut verify).await?;
-        verify != [0]
-    } else {
-        false
+    // The CRC and the optional flags byte follow the image.
+    let (expected, verify, erase_first) = match read_tail(conn, head).await? {
+        Ok(tail) => tail,
+        Err(reply) => return Ok(reply),
     };
+    if erase_first {
+        return Ok(Reply::Error(
+            "this daemon writes an image to the device as it arrives and cannot erase first; the image was \
+             written WITHOUT the erase"
+                .to_owned(),
+        ));
+    }
     let actual = crc.finalize();
     if actual != expected {
         return Ok(Reply::Error(format!(
@@ -340,7 +388,24 @@ where
         return Ok(Reply::ok());
     }
     busy.switch(Activity::Verifying);
-    verify_by_crc(conn, &gadget.device, &state.clock, &alt, image_len, expected).await
+    verify_by_crc(conn, &gadget.device, &state.clock, alt, image_len, expected).await
+}
+
+/// What follows a streamed image: its CRC and the flags byte, if there is one, as
+/// `(crc, verify, erase_first)`, or the refusal for flags this version does not define.
+async fn read_tail<W: Wire>(conn: &mut W, head: &Head) -> Result<Result<(u32, bool, bool), Reply>, DaemonError> {
+    let mut word = [0_u8; 4];
+    conn.payload(&mut word).await?;
+    let expected = u32::from_be_bytes(word);
+    if !head.verify_follows {
+        return Ok(Ok((expected, false, false)));
+    }
+    let mut byte = [0_u8; 1];
+    conn.payload(&mut byte).await?;
+    Ok(match split_write_flags(byte[0]) {
+        Ok((verify, erase_first)) => Ok((expected, verify == Some(true), erase_first)),
+        Err(error) => Err(Reply::Error(error.wire_message().unwrap_or("bad flags").to_owned())),
+    })
 }
 
 /// A streamed write's verify: the image is gone, so the read-back is compared with the
@@ -381,6 +446,200 @@ where
     }
     conn.log(&ops::matched_note(len)).await?;
     Ok(Reply::ok())
+}
+
+/// Why an image of `len` bytes is refused before anything else happens, or `None`.
+///
+/// Both are refusals the device would only report after an erase: an empty image
+/// (`ops::write` refuses it at the first block) and one too big for this daemon.
+fn refuse_image<B, C>(state: &DaemonState<B, C>, len: u64) -> Option<Reply> {
+    if len == 0 {
+        return Some(Reply::Error(
+            "the image is empty; there is nothing to write, and nothing was touched".to_owned(),
+        ));
+    }
+    if len > u64::from(state.max_image) {
+        return Some(Reply::Error(format!(
+            "the image is {len} bytes and this daemon takes at most {} bytes; nothing was touched",
+            state.max_image
+        )));
+    }
+    None
+}
+
+/// The device, once nobody else has it; `None` when it stayed busy.
+async fn take_device<W, B, C>(conn: &mut W, state: &DaemonState<B, C>) -> Result<Option<Option<Permit>>, DaemonError>
+where
+    W: Wire,
+{
+    match super::admit(conn, state, Command::Write).await? {
+        super::Admission::Run(permit) => Ok(Some(permit)),
+        super::Admission::ListOnly | super::Admission::Refused(_) => Ok(None),
+    }
+}
+
+/// Erase the whole flash on the gadget in hand, as the first half of an erase-first
+/// write. `Some` is the answer when it failed.
+async fn erase_gadget<W, B, C, T>(
+    conn: &mut W,
+    state: &DaemonState<B, C>,
+    device: &T,
+    queue: &Queue,
+    sink: &mut dyn FnMut(tdfu_core::Progress),
+    busy: &Busy,
+) -> Result<Option<Reply>, DaemonError>
+where
+    W: Wire,
+    C: Sleeper,
+    T: tdfu_usb::LocalUsbTransport,
+{
+    busy.switch(Activity::Erasing);
+    let erased = pump(conn, Command::Write, queue, ops::erase(device, &state.clock, sink)).await?;
+    Ok(erased.err().map(|error| Reply::failed("erase", &error)))
+}
+
+/// How much of a spooled image is received, hashed and written to the file at a time.
+const SPOOL_CHUNK: usize = 1 << 20;
+
+/// A `WRITE` whose image is received into a file first and written from it.
+///
+/// **Order, and why.** Nothing here touches the device until the whole image has
+/// arrived (a connection that drops half way costs a temporary file, not a blank chip),
+/// its CRC has matched, its flags are understood, the device is a gadget and has the alt.
+/// Only then does an erase-first write erase, and the write that follows reads the file,
+/// so it cannot fail for want of the client.
+async fn spooled<W, B, C>(
+    conn: &mut W,
+    state: &mut DaemonState<B, C>,
+    head: &Head,
+    alt: &AltSel,
+) -> Result<Reply, DaemonError>
+where
+    W: Wire,
+    B: LocalUsbBackend,
+    C: Sleeper,
+{
+    let (mut spool, crc) = match receive(conn, state, head).await? {
+        Ok(received) => received,
+        Err(reply) => return Ok(reply),
+    };
+    let image_len = u64::from(head.image_len);
+    let (expected, verify, erase_first) = match read_tail(conn, head).await? {
+        Ok(tail) => tail,
+        Err(reply) => return Ok(reply),
+    };
+    if crc != expected {
+        return Ok(Reply::Error(format!(
+            "{CRC_MISMATCH}: the image arrived damaged; nothing was touched"
+        )));
+    }
+    let path = spool.finish().to_path_buf();
+    let mut source = match std::fs::File::open(&path) {
+        Ok(file) => FileSource(file),
+        Err(error) => return Ok(Reply::failed("write", &Error::Io(error))),
+    };
+
+    let Some(_permit) = take_device(conn, state).await? else {
+        return Ok(Reply::Error(super::busy_message(state)));
+    };
+    state.arm();
+    let busy = state.busy(Activity::Writing);
+    let target = match state.row(head.index) {
+        Ok(row) => Target::of_row(head.index, &row),
+        Err(error) => return Ok(Reply::failed("write", &error)),
+    };
+    let queue = Queue::new();
+    let mut sink = queue.sink();
+    let gadget = match pump(
+        conn,
+        Command::Write,
+        &queue,
+        await_gadget(
+            &state.backend,
+            &state.clock,
+            state.window,
+            &target,
+            Some(alt),
+            &mut sink,
+        ),
+    )
+    .await?
+    {
+        Ok(gadget) => gadget,
+        Err(failure) => return Ok(Reply::failed("write", &failure.into_error())),
+    };
+
+    if erase_first {
+        if let Some(refusal) = erase_gadget(conn, state, &gadget.device, &queue, &mut sink, &busy).await? {
+            return Ok(refusal);
+        }
+        busy.switch(Activity::Writing);
+    }
+    let written = pump(
+        conn,
+        Command::Write,
+        &queue,
+        ops::write_from(&gadget.device, &state.clock, alt, image_len, &mut source, &mut sink),
+    )
+    .await?;
+    if let Err(error) = written {
+        return Ok(failure_reply(&error));
+    }
+    if !verify {
+        return Ok(Reply::ok());
+    }
+    busy.switch(Activity::Verifying);
+    verify_by_crc(conn, &gadget.device, &state.clock, alt, image_len, expected).await
+}
+
+/// Receive a spooled image into its file, returning the file and the CRC of what arrived,
+/// or the refusal (nowhere to put it, no room left).
+async fn receive<W, B, C>(
+    conn: &mut W,
+    state: &DaemonState<B, C>,
+    head: &Head,
+) -> Result<Result<(Staged, u32), Reply>, DaemonError>
+where
+    W: Wire,
+{
+    use std::io::Write as _;
+
+    let cannot = |error: std::io::Error| {
+        Reply::Error(format!(
+            "cannot hold the image in {}: {error}; nothing was touched",
+            state.staging_dir.display()
+        ))
+    };
+    let mut spool = match Staged::create(&state.staging_dir, "tdfu-write") {
+        Ok(spool) => spool,
+        Err(error) => return Ok(Err(cannot(error))),
+    };
+    let mut crc = Crc32::new();
+    let mut left = u64::from(head.image_len);
+    let mut chunk = vec![0_u8; SPOOL_CHUNK];
+    while left > 0 {
+        let take = usize::try_from(left).map_or(SPOOL_CHUNK, |left| left.min(SPOOL_CHUNK));
+        let Some(piece) = chunk.get_mut(..take) else {
+            return Err(DaemonError::Stream("a spool chunk past its buffer"));
+        };
+        conn.payload(piece).await?;
+        crc.update(piece);
+        if let Some(Err(error)) = spool.file().map(|file| file.write_all(piece)) {
+            return Ok(Err(cannot(error)));
+        }
+        left -= take as u64;
+        conn.vigil()?;
+    }
+    Ok(Ok((spool, crc.finalize())))
+}
+
+/// A spooled image, read back from its file for the device.
+struct FileSource(std::fs::File);
+
+impl AsyncSource for FileSource {
+    async fn read_exact(&mut self, buf: &mut [u8]) -> std::io::Result<()> {
+        std::io::Read::read_exact(&mut self.0, buf)
+    }
 }
 
 /// A streamed `WRITE`'s fields up to its image.
@@ -511,6 +770,7 @@ mod tests {
             image: image.to_vec(),
             crc32: crc32(image),
             verify,
+            erase_first: false,
         }
     }
 
@@ -1323,6 +1583,240 @@ mod tests {
         assert!(matches!(outcome, Err(DaemonError::Truncated { .. })), "{outcome:?}");
         assert!(conn.response().is_none(), "nobody is left to answer");
         assert_eq!(state.activity(), Activity::Idle);
+        Ok(())
+    }
+
+    // ----- Nothing is erased for a write that will be refused ---------------------------
+
+    fn erasing_write(alt: &[u8], image: &[u8]) -> Request {
+        let mut request = write_request(alt, image, Some(true));
+        if let Request::Write { erase_first, .. } = &mut request {
+            *erase_first = true;
+        }
+        request
+    }
+
+    /// A gadget holding `0x5A` everywhere, so an erase (0xFF) or a write shows.
+    fn used_gadget() -> FakeBackend {
+        FakeBackend::new(vec![FakeBackend::gadget_holding(&[0x5A; 4096])])
+    }
+
+    /// The flash is as it was and nothing was erased.
+    fn untouched(state: &DaemonState<FakeBackend, RecordingClock>) -> TestResult {
+        let gadget = state.backend.gadget_at(0).ok_or("row 0 is the emulator")?;
+        assert_eq!(gadget.erases(), 0, "an erase was issued");
+        let medium = gadget.medium(0).ok_or("alt 0 has a medium")?;
+        assert!(medium.iter().all(|&byte| byte == 0x5A), "the flash changed");
+        assert_eq!(state.activity(), Activity::Idle);
+        Ok(())
+    }
+
+    fn answer(conn: &LoopbackConn) -> String {
+        conn.error_text().unwrap_or_default()
+    }
+
+    /// An erase-first write whose image is over the daemon's limit, empty, damaged or
+    /// aimed at an alt the loader does not have is refused with no erase issued: the
+    /// incident was a 256 MiB image refused after the whole chip had been wiped.
+    #[test]
+    fn an_erase_first_write_that_will_be_refused_never_erases() -> TestResult {
+        let image = vec![0xA5_u8; 2048];
+        let mut damaged = erasing_write(b"flash", &image);
+        if let Request::Write { crc32: value, .. } = &mut damaged {
+            *value ^= 1;
+        }
+        let cases: Vec<(&str, Request, u32, &str)> = vec![
+            (
+                "over the limit",
+                erasing_write(b"flash", &image),
+                1024,
+                "takes at most 1024 bytes",
+            ),
+            ("empty", erasing_write(b"flash", &[]), u32::MAX, "image is empty"),
+            ("damaged", damaged, u32::MAX, CRC_MISMATCH),
+            (
+                "no such alt",
+                erasing_write(b"nosuch", &image),
+                u32::MAX,
+                "write failed",
+            ),
+        ];
+        for (name, request, limit, expect) in cases {
+            let mut state = used_gadget_state(limit);
+            block_on(seen(&mut state))?;
+            let mut conn = LoopbackConn::raw();
+            block_on(dispatch(&mut conn, &mut state, Command::Write, &request.encode()?))?;
+            assert!(answer(&conn).contains(expect), "{name}: {}", answer(&conn));
+            untouched(&state).map_err(|error| format!("{name}: {error}"))?;
+        }
+        Ok(())
+    }
+
+    fn used_gadget_state(limit: u32) -> DaemonState<FakeBackend, RecordingClock> {
+        daemon(used_gadget()).with_max_image(limit)
+    }
+
+    /// The good case: the chip is erased once, then written, then verified.
+    #[test]
+    fn an_erase_first_write_erases_then_writes() -> TestResult {
+        let image = vec![0xA5_u8; 1024];
+        let mut state = daemon(used_gadget());
+        block_on(seen(&mut state))?;
+        let mut conn = LoopbackConn::raw();
+        block_on(dispatch(
+            &mut conn,
+            &mut state,
+            Command::Write,
+            &erasing_write(b"flash", &image).encode()?,
+        ))?;
+        assert_eq!(conn.response(), Some((Status::Ok, b"OK".to_vec())), "{}", answer(&conn));
+        let gadget = state.backend.gadget_at(0).ok_or("row 0")?;
+        assert_eq!(gadget.erases(), 1);
+        let medium = gadget.medium(0).ok_or("medium")?;
+        assert_eq!(&medium[..1024], image.as_slice());
+        assert!(medium[1024..].iter().all(|&byte| byte == 0xFF), "the rest is erased");
+        Ok(())
+    }
+
+    fn spooling(scratch: &crate::commands::fake::Scratch, limit: u32) -> DaemonState<FakeBackend, RecordingClock> {
+        daemon(used_gadget())
+            .with_stream_above(16)
+            .with_spooled_writes()
+            .with_staging_dir(scratch.root())
+            .with_max_image(limit)
+    }
+
+    fn spool_is_empty(scratch: &crate::commands::fake::Scratch) -> TestResult {
+        let left: Vec<_> = std::fs::read_dir(scratch.root())?.collect();
+        assert!(left.is_empty(), "the spool file was left behind: {left:?}");
+        Ok(())
+    }
+
+    /// A big image is received into a file, checked, and only then erased and written.
+    #[test]
+    fn a_spooled_erase_first_write_lands_and_cleans_up() -> TestResult {
+        let scratch = crate::commands::fake::Scratch::new("spool-ok")?;
+        let image: Vec<u8> = (0..3000_u32).map(|n| (n % 251) as u8).collect();
+        let mut state = spooling(&scratch, u32::MAX);
+        block_on(seen(&mut state))?;
+        let mut conn = LoopbackConn::raw();
+        block_on(dispatch_streamed(
+            &mut conn,
+            &mut state,
+            Command::Write,
+            &erasing_write(b"flash", &image).encode()?,
+        ))?;
+        assert_eq!(conn.response(), Some((Status::Ok, b"OK".to_vec())), "{}", answer(&conn));
+        let gadget = state.backend.gadget_at(0).ok_or("row 0")?;
+        assert_eq!(gadget.erases(), 1);
+        let medium = gadget.medium(0).ok_or("medium")?;
+        assert_eq!(&medium[..3000], image.as_slice());
+        assert!(medium[3000..].iter().all(|&byte| byte == 0xFF));
+        assert_eq!(state.activity(), Activity::Idle);
+        spool_is_empty(&scratch)
+    }
+
+    /// The same refusals, on the spooled path: nothing erased, the spool file gone.
+    #[test]
+    fn a_spooled_write_that_will_be_refused_never_erases() -> TestResult {
+        let image = vec![0xA5_u8; 3000];
+        let mut damaged = erasing_write(b"flash", &image);
+        if let Request::Write { crc32: value, .. } = &mut damaged {
+            *value ^= 1;
+        }
+        let cases: Vec<(&str, Request, u32, &str)> = vec![
+            (
+                "over the limit",
+                erasing_write(b"flash", &image),
+                2048,
+                "takes at most 2048 bytes",
+            ),
+            ("damaged", damaged, u32::MAX, "the image arrived damaged"),
+            (
+                "no such alt",
+                erasing_write(b"nosuch", &image),
+                u32::MAX,
+                "write failed",
+            ),
+        ];
+        for (name, request, limit, expect) in cases {
+            let scratch = crate::commands::fake::Scratch::new(&format!("spool-{}", name.replace(' ', "-")))?;
+            let mut state = spooling(&scratch, limit);
+            block_on(seen(&mut state))?;
+            let mut conn = LoopbackConn::raw();
+            block_on(dispatch_streamed(
+                &mut conn,
+                &mut state,
+                Command::Write,
+                &request.encode()?,
+            ))?;
+            assert!(answer(&conn).contains(expect), "{name}: {}", answer(&conn));
+            untouched(&state).map_err(|error| format!("{name}: {error}"))?;
+            spool_is_empty(&scratch)?;
+        }
+        Ok(())
+    }
+
+    /// A client that stops sending half way costs a spool file and nothing else: the
+    /// chip was not erased for an image that never arrived.
+    #[test]
+    fn a_client_that_drops_mid_upload_leaves_the_chip_alone() -> TestResult {
+        let scratch = crate::commands::fake::Scratch::new("spool-drop")?;
+        let image = vec![0xA5_u8; 3000];
+        let payload = erasing_write(b"flash", &image).encode()?;
+        let mut state = spooling(&scratch, u32::MAX);
+        block_on(seen(&mut state))?;
+        let mut conn = LoopbackConn::raw();
+        conn.feed(&payload[..payload.len() / 2]);
+        conn.serving(Some(Command::Write));
+        let outcome = block_on(crate::commands::dispatch_streamed(
+            &mut conn,
+            &mut state,
+            Command::Write,
+            payload.len() as u64,
+        ));
+        assert!(outcome.is_err(), "a short upload is a failed connection");
+        untouched(&state)?;
+        spool_is_empty(&scratch)
+    }
+
+    /// A daemon that writes as the image arrives cannot erase first, and says so rather
+    /// than skipping the erase in silence.
+    #[test]
+    fn a_daemon_that_streams_straight_to_the_device_does_not_pretend_to_erase() -> TestResult {
+        let image = vec![0xA5_u8; 3000];
+        let mut state = daemon(used_gadget()).with_stream_above(16);
+        block_on(seen(&mut state))?;
+        let mut conn = LoopbackConn::raw();
+        block_on(dispatch_streamed(
+            &mut conn,
+            &mut state,
+            Command::Write,
+            &erasing_write(b"flash", &image).encode()?,
+        ))?;
+        assert!(answer(&conn).contains("WITHOUT the erase"), "{}", answer(&conn));
+        Ok(())
+    }
+
+    /// `CMD_INFO` says what this daemon does with a write.
+    #[test]
+    fn info_names_the_image_limit_and_whether_it_erases_first() -> TestResult {
+        let mut state = daemon(FakeBackend::empty()).with_max_image(4096).with_spooled_writes();
+        let mut conn = LoopbackConn::raw();
+        block_on(dispatch(&mut conn, &mut state, Command::Info, &[]))?;
+        let Some((Status::Ok, payload)) = conn.response() else {
+            return Err("no answer".into());
+        };
+        let info = tdfu_proto::DaemonInfo::decode(&payload);
+        assert_eq!(info.max_image, Some(4096));
+        assert_eq!(info.erase_first, Some(true));
+        let mut state = daemon(FakeBackend::empty());
+        let mut conn = LoopbackConn::raw();
+        block_on(dispatch(&mut conn, &mut state, Command::Info, &[]))?;
+        let Some((Status::Ok, payload)) = conn.response() else {
+            return Err("no answer".into());
+        };
+        assert_eq!(tdfu_proto::DaemonInfo::decode(&payload).erase_first, Some(false));
         Ok(())
     }
 }

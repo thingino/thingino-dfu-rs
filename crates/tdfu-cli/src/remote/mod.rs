@@ -117,6 +117,13 @@ pub async fn run<C: Sleeper>(
     err: &mut dyn Write,
 ) -> Result<(), Failure> {
     let at = Address::new(remote.host.clone(), remote.port);
+    // What no daemon could take is refused before there is a connection, let alone an
+    // erase.
+    if let Some(image) = loaded.write.as_deref()
+        && let Some(refusal) = image_too_big(image.len() as u64, u64::from(tdfu_proto::MAX_IMAGE), "the wire")
+    {
+        return Err(refusal.failure(OpClass::Device));
+    }
     let client = Client::connect(at.clone(), remote.token.as_deref()).map_err(|error| {
         // Everything before the first command is the protocol class: there is no
         // operation yet to take the blame.
@@ -131,7 +138,7 @@ pub async fn run<C: Sleeper>(
         devices: None,
         chosen: Chosen::Operator,
         bar: Bar::new(),
-        daemon_loaders: None,
+        daemon_info: None,
     };
     // One line, on stderr, saying which machine did this. A pasted terminal that does not
     // say where a flash happened costs a round trip, and the local run's banner makes the
@@ -175,8 +182,8 @@ struct Session<'a> {
     chosen: Chosen,
     /// Where an operation's account of itself goes.
     bar: Bar,
-    /// Whether the daemon has a loader tree of its own, once asked ([`Session::daemon_loaders`]).
-    daemon_loaders: Option<Loaders>,
+    /// What the daemon said about itself, once asked ([`Session::daemon_info`]).
+    daemon_info: Option<DaemonInfo>,
 }
 
 /// A row of the daemon's listing, and the identity that listing gave it.
@@ -311,7 +318,7 @@ impl Session<'_> {
             Action::List => self.list(out, err),
             Action::Diag => self.diag(out, err),
             Action::Bootstrap(trigger) => self.bootstrap(*trigger, clock, err).await,
-            Action::Erase => self.erase(err),
+            Action::Erase => self.erase_step(err),
             Action::Write => self.write(err),
             Action::Verify => Self::verify(self.plan),
             Action::Read => self.read(err),
@@ -688,22 +695,69 @@ impl Session<'_> {
         ))
     }
 
-    /// Whether the daemon has a loader tree of its own (`CMD_INFO`), asked once per
-    /// connection. A daemon that predates the question refuses it as an unknown command
-    /// and keeps the connection, and it has a tree: every daemon before it did.
-    fn daemon_loaders(&mut self, err: &mut dyn Write) -> Result<Loaders, RemoteError> {
-        if let Some(known) = self.daemon_loaders {
-            return Ok(known);
+    /// What the daemon says about itself (`CMD_INFO`), asked once per connection. A daemon
+    /// that predates the question refuses it as an unknown command and keeps the
+    /// connection; it has a loader tree, no image limit but the wire's, and cannot erase
+    /// first.
+    fn daemon_info(&mut self, err: &mut dyn Write) -> Result<DaemonInfo, RemoteError> {
+        if let Some(known) = &self.daemon_info {
+            return Ok(known.clone());
         }
         self.send(&Request::Info, doing::INFO)?;
-        let loaders = match self.finish(doing::INFO, err) {
-            Ok(payload) => DaemonInfo::decode(&payload).loaders.unwrap_or(Loaders::Tree),
-            Err(RemoteError::Refused(message)) if message.ends_with(": unknown command") => Loaders::Tree,
+        let info = match self.finish(doing::INFO, err) {
+            Ok(payload) => DaemonInfo::decode(&payload),
+            Err(RemoteError::Refused(message)) if message.ends_with(": unknown command") => DaemonInfo::default(),
             Err(other) => return Err(other),
         };
-        tracing::debug!(?loaders, "the daemon's loaders");
-        self.daemon_loaders = Some(loaders);
-        Ok(loaders)
+        tracing::debug!(?info, "the daemon's answer");
+        self.daemon_info = Some(info.clone());
+        Ok(info)
+    }
+
+    /// Whether the daemon has a loader tree of its own. `Loaders` is `#[non_exhaustive]`:
+    /// a kind added later is a tree until this client knows better, which is what every
+    /// daemon before the question was.
+    fn daemon_loaders(&mut self, err: &mut dyn Write) -> Result<Loaders, RemoteError> {
+        Ok(self.daemon_info(err)?.loaders.unwrap_or(Loaders::Tree))
+    }
+
+    /// Refuse a `-w` image this daemon would not take, before anything has happened.
+    fn check_write_fits(&mut self, err: &mut dyn Write) -> Result<(), RemoteError> {
+        let Some(len) = self.loaded.write.as_ref().map(|image| image.len() as u64) else {
+            return Ok(());
+        };
+        let limit = self
+            .daemon_info(err)?
+            .max_image
+            .unwrap_or_else(|| u64::from(tdfu_proto::MAX_PAYLOAD));
+        let at = self.at.to_string();
+        image_too_big(len, limit, &format!("the daemon at {at}")).map_or(Ok(()), Err)
+    }
+
+    /// Whether `--erase` and `-w` go out as one command: both are in the plan and the
+    /// daemon says it takes the whole image, and checks it, before it erases.
+    fn erase_rides_the_write(&mut self, err: &mut dyn Write) -> Result<bool, RemoteError> {
+        if !(self.plan.does(&Action::Erase) && self.plan.does(&Action::Write)) {
+            return Ok(false);
+        }
+        Ok(self.daemon_info(err)?.erase_first == Some(true))
+    }
+
+    /// `--erase` as a plan step: nothing to send when the write carries it.
+    fn erase_step(&mut self, err: &mut dyn Write) -> Result<(), RemoteError> {
+        // The one step that can destroy what the write needs a place for: whatever this
+        // daemon would refuse about the image is learned before the erase, not after.
+        if self.plan.does(&Action::Write) {
+            self.check_write_fits(err)?;
+        }
+        if self.erase_rides_the_write(err)? {
+            self.say(
+                "The erase goes with the write, as one command the daemon checks before it erases.",
+                err,
+            );
+            return Ok(());
+        }
+        self.erase(err)
     }
 
     /// `--erase`: the wipe token, written to the loader's `erase` alt.
@@ -728,6 +782,7 @@ impl Session<'_> {
                 image: ERASE_TOKEN.to_vec(),
                 crc32: crc32(ERASE_TOKEN),
                 verify: None,
+                erase_first: false,
             },
             doing::ERASE,
         )?;
@@ -754,6 +809,7 @@ impl Session<'_> {
         };
         let index = self.wire_index()?;
         let verify = self.plan.does(&Action::Verify);
+        let erase_first = self.erase_rides_the_write(err)?;
         let doing = if verify { doing::WRITE_AND_VERIFY } else { doing::WRITE };
         self.say(
             &format!(
@@ -779,6 +835,7 @@ impl Session<'_> {
                 // reads them the same way; `None` is "the client said nothing about
                 // verifying", which is what a run without `--verify` means.
                 verify: verify.then_some(true),
+                erase_first,
             },
             doing,
             err,
@@ -1107,4 +1164,14 @@ fn alt_phrase(alt: &AltSel) -> String {
 /// disagreement must not exit **4** here and **2** locally.
 fn disagreement(what: &str) -> RemoteError {
     RemoteError::refusal(format!("{what}: this is a bug in thingino-dfu, not in the command"))
+}
+
+/// The refusal for an image of `len` bytes against a `limit`, or `None` if it fits.
+fn image_too_big(len: u64, limit: u64, who: &str) -> Option<RemoteError> {
+    (len > limit).then(|| {
+        RemoteError::refusal(format!(
+            "the image for -w is {len} bytes and {who} takes at most {limit}; nothing was sent and \
+             nothing was erased"
+        ))
+    })
 }

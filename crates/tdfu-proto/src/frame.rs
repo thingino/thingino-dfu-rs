@@ -180,7 +180,7 @@ impl RequestHeader {
     /// [`ProtoError::PayloadTooLarge`] or [`ProtoError::UnknownCommand`].
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
         let (kind, payload_len) = split_header(bytes)?;
-        if exceeds_payload_cap(payload_len) {
+        if exceeds_request_cap(kind, payload_len) {
             return Err(ProtoError::PayloadTooLarge);
         }
         Ok(Self {
@@ -205,8 +205,8 @@ impl RequestHeader {
     /// # Errors
     /// As [`decode`](RequestHeader::decode), minus [`ProtoError::UnknownCommand`].
     pub fn announced_payload_len(bytes: &[u8]) -> Result<u32, ProtoError> {
-        let (_, payload_len) = split_header(bytes)?;
-        if exceeds_payload_cap(payload_len) {
+        let (kind, payload_len) = split_header(bytes)?;
+        if exceeds_request_cap(kind, payload_len) {
             return Err(ProtoError::PayloadTooLarge);
         }
         Ok(payload_len)
@@ -300,6 +300,20 @@ pub const fn exceeds_payload_cap(len: u32) -> bool {
     len > crate::MAX_PAYLOAD
 }
 
+/// Is `len` over the cap for a request whose command byte is `kind`?
+///
+/// A `WRITE` may carry an image ([`MAX_WRITE_PAYLOAD`](crate::MAX_WRITE_PAYLOAD)); every
+/// other request, and an unknown command whose payload is skipped, keeps
+/// [`MAX_PAYLOAD`](crate::MAX_PAYLOAD).
+#[must_use]
+pub const fn exceeds_request_cap(kind: u8, len: u32) -> bool {
+    if kind == Command::Write.wire_byte() {
+        len > crate::MAX_WRITE_PAYLOAD
+    } else {
+        exceeds_payload_cap(len)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Command, HEADER_LEN, RequestHeader, ResponseHeader, Status, exceeds_payload_cap};
@@ -320,7 +334,7 @@ mod tests {
         };
         assert_eq!(
             request.encode(),
-            [b'T', b'D', b'F', b'U', 0x01, 0x03, 0x00, 0x01, 0x02, 0x03]
+            [b'T', b'D', b'F', b'U', 0x02, 0x03, 0x00, 0x01, 0x02, 0x03]
         );
         let response = ResponseHeader {
             status: Status::Error,
@@ -328,7 +342,7 @@ mod tests {
         };
         assert_eq!(
             response.encode(),
-            [b'T', b'D', b'F', b'U', 0x01, 0x01, 0x00, 0x00, 0x00, 0x05]
+            [b'T', b'D', b'F', b'U', 0x02, 0x01, 0x00, 0x00, 0x00, 0x05]
         );
         assert_eq!(RequestHeader::decode(&request.encode())?, request);
         assert_eq!(ResponseHeader::decode(&response.encode())?, response);
@@ -417,7 +431,7 @@ mod tests {
             Err(ProtoError::BadMagic)
         );
         spoiled[0] = b'T';
-        spoiled[4] = 2;
+        spoiled[4] = 1;
         assert_eq!(
             RequestHeader::announced_payload_len(&spoiled),
             Err(ProtoError::VersionMismatch)
@@ -472,7 +486,15 @@ mod tests {
 
         let at_cap = header(Command::Write.wire_byte(), MAX_PAYLOAD);
         assert_eq!(RequestHeader::decode(&at_cap)?.payload_len, MAX_PAYLOAD);
-        let over = header(Command::Write.wire_byte(), MAX_PAYLOAD + 1);
+        let over = header(Command::Read.wire_byte(), MAX_PAYLOAD + 1);
+        assert_eq!(RequestHeader::decode(&over), Err(ProtoError::PayloadTooLarge));
+
+        // A WRITE carries an image and has its own, larger cap.
+        let image = header(Command::Write.wire_byte(), MAX_PAYLOAD + 1);
+        assert_eq!(RequestHeader::decode(&image)?.payload_len, MAX_PAYLOAD + 1);
+        let at_cap = header(Command::Write.wire_byte(), crate::MAX_WRITE_PAYLOAD);
+        assert_eq!(RequestHeader::decode(&at_cap)?.payload_len, crate::MAX_WRITE_PAYLOAD);
+        let over = header(Command::Write.wire_byte(), crate::MAX_WRITE_PAYLOAD + 1);
         assert_eq!(RequestHeader::decode(&over), Err(ProtoError::PayloadTooLarge));
 
         // The receiving side applies the same predicate to a final response...

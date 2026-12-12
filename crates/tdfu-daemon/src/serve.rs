@@ -1010,6 +1010,7 @@ mod tests {
                 image: image.clone(),
                 crc32: tdfu_proto::crc32(&image),
                 verify: Some(true),
+                erase_first: false,
             };
             stream.write_all(&frame_of(&write)?).await?;
             let written = final_frame(&mut stream).await?;

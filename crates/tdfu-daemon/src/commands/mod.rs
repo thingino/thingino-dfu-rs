@@ -248,13 +248,12 @@ where
     C: Sleeper,
 {
     let reply = match cmd {
-        Command::Write | Command::Bootstrap => match admit(conn, state, cmd).await? {
+        // A write takes the device itself, once its image has arrived and been checked:
+        // an upload that is still coming in must not hold the bus.
+        Command::Write => write::streamed(conn, state, len).await?,
+        Command::Bootstrap => match admit(conn, state, cmd).await? {
             Admission::Run(permit) => {
-                let reply = if cmd == Command::Write {
-                    write::streamed(conn, state, len).await?
-                } else {
-                    bootstrap::streamed(conn, state, len).await?
-                };
+                let reply = bootstrap::streamed(conn, state, len).await?;
                 drop(permit);
                 reply
             }
@@ -423,6 +422,8 @@ fn info<B, C>(state: &DaemonState<B, C>) -> DaemonInfo {
         Loaders::Absent
     };
     DaemonInfo::new(tdfu_core::build::version_line(), loaders)
+        .with_max_image(u64::from(state.max_image))
+        .with_erase_first(state.spool_writes)
 }
 
 /// [`Request::is_erase`] behind a name, so the `match` guard above reads as the rule it
@@ -820,6 +821,7 @@ mod tests {
             image: image.clone(),
             crc32: tdfu_proto::crc32(&image),
             verify: Some(true),
+            erase_first: false,
         }
         .encode()?;
 
@@ -891,6 +893,7 @@ mod tests {
             image: image.clone(),
             crc32: tdfu_proto::crc32(&image),
             verify: None,
+            erase_first: false,
         }
         .encode()?;
         let mut state = daemon(FakeBackend::new(vec![FakeBackend::gadget()]));

@@ -146,6 +146,16 @@ A client that closes its connection mid-command ends that command and frees the 
 command that makes no progress for 300 s ends the daemon with status 75 so a service
 manager with `Restart=on-failure` starts it again.
 
+A write may carry an image of up to 1 GiB (`--max-image <MiB>` lowers the limit). An image
+over 16 MiB is received into a file under `--staging-dir` first (the system temporary
+directory by default; on a tmpfs that is RAM, so point it at disk for the largest images)
+and checked before the device is touched. `--erase -w` is one command: the daemon erases
+only after the whole image has arrived, its CRC matched, and the device and the alt are in
+hand, so an image it would refuse never costs an erase. The loader does not report the
+flash size, so an image larger than the chip is still caught only by the device.
+Protocol version 2; a version 1 client or daemon is refused at its first command with a
+message naming both versions.
+
 The browser flasher's remote mode talks to the same daemon.
 
 ### The browser flasher

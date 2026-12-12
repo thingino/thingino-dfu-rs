@@ -116,6 +116,7 @@ fn an_over_long_field_is_an_error_not_a_shorter_field() {
         image: Vec::new(),
         crc32: 0,
         verify: None,
+        erase_first: false,
     };
     assert_eq!(
         request.encode(),
@@ -135,6 +136,7 @@ fn an_over_long_field_is_an_error_not_a_shorter_field() {
             image: Vec::new(),
             crc32: 0,
             verify: None,
+            erase_first: false,
         };
         assert_eq!(request.encode().is_ok(), expected_ok, "alt of {len} bytes");
     }
@@ -173,7 +175,8 @@ fn an_over_long_field_is_an_error_not_a_shorter_field() {
             alt: Vec::new(),
             image: Vec::new(),
             crc32: 0,
-            verify: None
+            verify: None,
+            erase_first: false,
         }
         .encode(),
         too_long("variant")
@@ -191,6 +194,7 @@ fn an_encode_refusal_has_no_wire_wording() {
             image: Vec::new(),
             crc32: 0,
             verify: None,
+            erase_first: false,
         },
         Request::Bootstrap {
             index: 0,
@@ -247,6 +251,7 @@ fn rpc_a_long_variant_does_not_desync_the_fields() -> Result<(), ProtoError> {
             image: image.clone(),
             crc32: 0xDEAD_BEEF,
             verify: Some(true),
+            erase_first: false,
         };
         let payload = write.encode()?;
         // The layout, so the clamp's landing site is visible rather than argued:
