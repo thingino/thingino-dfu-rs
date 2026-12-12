@@ -120,15 +120,20 @@ where
     // USB reset cleared) has somewhere to go; `pump` flushes it before the upload's frames.
     let queue = Queue::new();
     let mut sink = queue.sink();
-    let gadget = match await_gadget(
-        &state.backend,
-        &state.clock,
-        state.window,
-        &target,
-        Some(&alt),
-        &mut sink,
+    let gadget = match pump(
+        conn,
+        Command::Read,
+        &queue,
+        await_gadget(
+            &state.backend,
+            &state.clock,
+            state.window,
+            &target,
+            Some(&alt),
+            &mut sink,
+        ),
     )
-    .await
+    .await?
     {
         Ok(gadget) => gadget,
         Err(failure) => return Ok(Reply::failed("read", &failure.into_error())),
@@ -434,7 +439,7 @@ mod tests {
     use super::EMPTY;
     use crate::commands::fake::Sent;
     use crate::commands::fake::{FakeBackend, LoopbackConn, Scratch, TestResult};
-    use crate::commands::fake::{dispatch, seen};
+    use crate::commands::fake::{dispatch, seen, t23_regs};
     use crate::commands::state::{Activity, DaemonState, ReadStaging, Window};
     use tdfu_core::clock::RecordingClock;
     use tdfu_proto::{Command, Request, Status, crc32};
@@ -447,6 +452,36 @@ mod tests {
                 probes: 3,
                 interval: core::time::Duration::from_millis(250),
             })
+    }
+
+    /// A client that hangs up while the daemon waits for the gadget ends the wait at its
+    /// next look, not after the whole window, and the daemon is not left busy. This is
+    /// the CLOSE-WAIT wedge: the wait held the device for 30 s with nobody listening.
+    #[test]
+    fn a_client_that_hangs_up_ends_the_wait_for_the_gadget() -> TestResult {
+        let scratch = Scratch::new("read-hangup")?;
+        let mut state = daemon(FakeBackend::new(vec![FakeBackend::bootrom(t23_regs())]), scratch.root());
+        block_on(seen(&mut state))?;
+        state.window = Window {
+            probes: 120,
+            interval: core::time::Duration::from_millis(250),
+        };
+        let mut conn = LoopbackConn::raw().hanging_up();
+        let payload = Request::Read {
+            index: 0,
+            variant: Vec::new(),
+            alt: Some(b"flash".to_vec()),
+        }
+        .encode()?;
+        let before = state.clock.slept().len();
+        let outcome = block_on(dispatch(&mut conn, &mut state, Command::Read, &payload));
+        assert!(outcome.is_err() || conn.error_text().is_some(), "{outcome:?}");
+        assert!(
+            state.clock.slept().len() - before < 5,
+            "the window ran on after the hang-up"
+        );
+        assert_eq!(state.activity(), Activity::Idle);
+        Ok(())
     }
 
     /// The request layout and its `[data][crc32 BE]` reply.

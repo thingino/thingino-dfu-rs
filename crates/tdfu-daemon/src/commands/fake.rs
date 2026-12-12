@@ -117,6 +117,9 @@ pub struct LoopbackConn {
     suppressed: RefCell<Vec<Sent>>,
     /// Frames left before writes start failing, modelling a client that went away.
     budget: Cell<Option<usize>>,
+    /// The client closed its socket without a frame being written: only a look at the
+    /// socket ([`Wire::vigil`]) finds out.
+    gone: Cell<bool>,
     /// What the daemon said it was doing as each frame went out, so a
     /// test can see the state *during* an operation and not only after it.
     watch: Option<ActivityWatch>,
@@ -150,6 +153,7 @@ impl LoopbackConn {
             current: Cell::new(None),
             suppressed: RefCell::new(Vec::new()),
             budget: Cell::new(None),
+            gone: Cell::new(false),
             watch: None,
             seen: RefCell::new(Vec::new()),
             payload: RefCell::new(VecDeque::new()),
@@ -160,6 +164,13 @@ impl LoopbackConn {
             elapsed: Rc::new(Cell::new(Duration::ZERO)),
             started: std::time::Instant::now(),
         }
+    }
+
+    /// A client that has closed its socket, as only [`Wire::vigil`] can tell.
+    #[must_use]
+    pub fn hanging_up(self) -> Self {
+        self.gone.set(true);
+        self
     }
 
     /// A handle on this connection's clock that outlives the mutable borrow `dispatch`
@@ -482,6 +493,16 @@ impl Wire for LoopbackConn {
             return Err(DaemonError::Stream("the reply ended short of its announced length"));
         }
         self.sent.borrow_mut().push(Sent::Response(status, body));
+        Ok(())
+    }
+
+    fn vigil(&mut self) -> Result<(), DaemonError> {
+        if self.gone.get() {
+            return Err(DaemonError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "the client closed the connection",
+            )));
+        }
         Ok(())
     }
 

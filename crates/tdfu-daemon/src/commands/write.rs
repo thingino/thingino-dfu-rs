@@ -107,15 +107,20 @@ where
     // USB reset cleared) has somewhere to go; `pump` flushes it before the download's frames.
     let queue = Queue::new();
     let mut sink = queue.sink();
-    let gadget = match await_gadget(
-        &state.backend,
-        &state.clock,
-        state.window,
-        &target,
-        Some(&alt),
-        &mut sink,
+    let gadget = match pump(
+        conn,
+        Command::Write,
+        &queue,
+        await_gadget(
+            &state.backend,
+            &state.clock,
+            state.window,
+            &target,
+            Some(&alt),
+            &mut sink,
+        ),
     )
-    .await
+    .await?
     {
         Ok(gadget) => gadget,
         Err(failure) => return Ok(Reply::failed("write", &failure.into_error())),
@@ -205,7 +210,14 @@ where
     // USB reset cleared) has somewhere to go; `pump` flushes it before the erase's frames.
     let queue = Queue::new();
     let mut sink = queue.sink();
-    let gadget = match await_gadget(&state.backend, &state.clock, state.window, &target, None, &mut sink).await {
+    let gadget = match pump(
+        conn,
+        Command::Write,
+        &queue,
+        await_gadget(&state.backend, &state.clock, state.window, &target, None, &mut sink),
+    )
+    .await?
+    {
         Ok(gadget) => gadget,
         Err(failure) => return Ok(Reply::failed("erase", &failure.into_error())),
     };
@@ -261,15 +273,20 @@ where
     };
     let queue = Queue::new();
     let mut sink = queue.sink();
-    let gadget = match await_gadget(
-        &state.backend,
-        &state.clock,
-        state.window,
-        &target,
-        Some(&alt),
-        &mut sink,
+    let gadget = match pump(
+        conn,
+        Command::Write,
+        &queue,
+        await_gadget(
+            &state.backend,
+            &state.clock,
+            state.window,
+            &target,
+            Some(&alt),
+            &mut sink,
+        ),
     )
-    .await
+    .await?
     {
         Ok(gadget) => gadget,
         Err(failure) => return Ok(Reply::failed("write", &failure.into_error())),
