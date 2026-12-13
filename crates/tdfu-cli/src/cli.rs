@@ -17,6 +17,7 @@
 //! | `-i`/`--index <num>` | same, bounded (see [`parse_index`]) |
 //! | `-b`/`--bootstrap` | same |
 //! | `-r`/`--read <file>`, `-w`/`--write <file>` | same |
+//! | (none) | `--dump-rom <file>`: save the bootrom's mask ROM |
 //! | `--diag`, `--verify`, `--erase`, `--reboot`, `--wait` | same |
 //! | `--cpu <variant>` | same, resolved at parse time (see [`parse_cpu`]) |
 //! | `--spl <file>`, `--uboot <file>`, `--firmware-dir <dir>` | same |
@@ -113,6 +114,10 @@ pub struct Cli {
     /// Dump eFuse / serial / secure-boot state from a bootrom device (read-only).
     #[arg(long = "diag", action = ArgAction::SetTrue, overrides_with = "diag")]
     pub diag: bool,
+
+    /// Save the bootrom's 32 KiB mask ROM from a bootrom device to FILE (read-only).
+    #[arg(long = "dump-rom", value_name = "FILE", action = ArgAction::Set, overrides_with = "dump_rom")]
+    pub dump_rom: Option<PathBuf>,
 
     /// Which device to operate on, as numbered by `-l`.
     #[arg(
@@ -509,6 +514,9 @@ impl Cli {
         if self.diag {
             actions.push(Action::Diag);
         }
+        if self.dump_rom.is_some() {
+            actions.push(Action::DumpRom);
+        }
         if self.erase {
             actions.push(Action::Erase);
         }
@@ -533,6 +541,7 @@ impl Cli {
         self.check_alt(&actions)?;
         self.check_bootstrap_options(&actions)?;
         self.check_diag(&actions)?;
+        self.check_dump_rom(&actions)?;
         Ok(actions)
     }
 
@@ -604,9 +613,25 @@ impl Cli {
         }
         if let Some(other) = actions
             .iter()
-            .find(|action| !matches!(action, Action::Diag | Action::List))
+            .find(|action| !matches!(action, Action::Diag | Action::DumpRom | Action::List))
         {
             return Err(PlanError::DiagIsStandalone {
+                with: other.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// `--dump-rom` is standalone, like `--diag`, and composes with `-l` the same way.
+    fn check_dump_rom(&self, actions: &[Action]) -> Result<(), PlanError> {
+        if self.dump_rom.is_none() {
+            return Ok(());
+        }
+        if let Some(other) = actions
+            .iter()
+            .find(|action| !matches!(action, Action::DumpRom | Action::List | Action::Diag))
+        {
+            return Err(PlanError::DumpRomIsStandalone {
                 with: other.to_string(),
             });
         }
@@ -637,6 +662,7 @@ impl Cli {
         Ok(Images {
             write: self.write.clone(),
             read: self.read.clone(),
+            rom: self.dump_rom.clone(),
             spl: self.spl.clone(),
             uboot: self.uboot.clone(),
             firmware_dir: self.firmware_dir.clone(),
@@ -1160,6 +1186,32 @@ mod tests {
     fn fe_cli_a_loader_pair_alone_implies_bootstrap() -> TestResult {
         let plan = parse(&["--spl", "spl.bin", "--uboot", "u.bin"])?.into_plan()?;
         assert_eq!(plan.actions, vec![Action::Bootstrap(BootstrapTrigger::Requested)]);
+        Ok(())
+    }
+
+    /// `--dump-rom` takes a file, composes with `-l`, and is refused beside a transfer.
+    #[test]
+    fn fe_cli_dump_rom_is_standalone() -> TestResult {
+        assert_eq!(
+            parse(&["--dump-rom", "rom.bin"])?.into_plan()?.actions,
+            vec![Action::DumpRom]
+        );
+        assert!(parse(&["--dump-rom"]).is_err(), "the file is required");
+        assert_eq!(
+            parse(&["-l", "--dump-rom", "rom.bin"])?.into_plan()?.actions,
+            vec![Action::List, Action::DumpRom]
+        );
+        for (args, with) in [
+            (vec!["--dump-rom", "r.bin", "-w", "f.bin"], "-w"),
+            (vec!["--dump-rom", "r.bin", "-b"], "-b"),
+            (vec!["--dump-rom", "r.bin", "--reboot"], "--reboot"),
+        ] {
+            assert_eq!(
+                parse(&args)?.into_plan().map(|plan| plan.actions),
+                Err(PlanError::DumpRomIsStandalone { with: with.to_owned() }),
+                "{args:?}"
+            );
+        }
         Ok(())
     }
 

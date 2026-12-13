@@ -59,6 +59,8 @@ pub struct Loaded {
     /// still holds its bytes: [`Output`] empties it when the first byte of the upload
     /// arrives.
     pub read: Option<Output>,
+    /// The `--dump-rom` target, held open the same way.
+    pub rom: Option<Output>,
     /// The `--spl` + `--uboot` pair, when one was given.
     pub loaders: Option<Blobs>,
 }
@@ -88,9 +90,23 @@ pub fn preflight(images: &Images) -> Result<Loaded> {
 
     // Last, because it is the only step that *changes* anything on disk: a run refused
     // for an unreadable `-w` leaves the `-r` target untouched.
-    let read = images.read.as_deref().map(create_output).transpose()?;
+    let read = images
+        .read
+        .as_deref()
+        .map(|path| create_output(path, "-r"))
+        .transpose()?;
+    let rom = images
+        .rom
+        .as_deref()
+        .map(|path| create_output(path, "--dump-rom"))
+        .transpose()?;
 
-    Ok(Loaded { write, read, loaders })
+    Ok(Loaded {
+        write,
+        read,
+        rom,
+        loaders,
+    })
 }
 
 /// Read the tree's loaders for a variant.
@@ -173,7 +189,7 @@ fn read_loader(path: &Path) -> Result<Vec<u8>> {
 /// `--wait`, would have destroyed an earlier dump for a transfer that never started.
 /// So the file is created if it is missing, opened for writing either way, and
 /// [`Output`] empties it when the first byte of the upload arrives.
-fn create_output(path: &Path) -> Result<Output> {
+fn create_output(path: &Path, flag: &str) -> Result<Output> {
     OpenOptions::new()
         .write(true)
         .create(true)
@@ -185,7 +201,7 @@ fn create_output(path: &Path) -> Result<Output> {
         .map_err(|source| {
             Error::Io(io::Error::new(
                 source.kind(),
-                format!("cannot create the output file for -r, {}: {source}", path.display()),
+                format!("cannot create the output file for {flag}, {}: {source}", path.display()),
             ))
         })
 }
@@ -341,7 +357,7 @@ mod tests {
     fn the_output_is_emptied_by_the_first_byte_written() -> TestResult {
         let scratch = Scratch::new("output-truncate")?;
         let target = scratch.write("out.bin", &[0x5A; 4096])?;
-        let mut out = super::create_output(&target)?;
+        let mut out = super::create_output(&target, "-r")?;
         assert_eq!(std::fs::metadata(&target)?.len(), 4096, "still there, unopened bytes");
 
         out.write_all(b"new dump")?;

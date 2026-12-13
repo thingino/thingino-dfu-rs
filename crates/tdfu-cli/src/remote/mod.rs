@@ -67,6 +67,8 @@ mod doing {
     pub const LIST: &str = "the device list";
     /// `CMD_DIAG`.
     pub const DIAG: &str = "the diagnostics";
+    /// `CMD_DUMP_ROM`.
+    pub const DUMP_ROM: &str = "the ROM dump";
     /// `CMD_BOOTSTRAP`.
     pub const BOOTSTRAP: &str = "the bootstrap";
     /// The wipe-token `CMD_WRITE`, which is named for what it does rather than for the
@@ -332,6 +334,7 @@ impl Session<'_> {
         match action {
             Action::List => self.list(out, err),
             Action::Diag => self.diag(out, err),
+            Action::DumpRom => self.dump_rom(out, err),
             Action::Bootstrap(trigger) => self.bootstrap(*trigger, clock, err).await,
             Action::Erase => self.erase_step(err),
             Action::Write => self.write(err),
@@ -373,6 +376,51 @@ impl Session<'_> {
         writeln!(out, "{}", report.trim_end_matches('\n'))
             .and_then(|()| out.flush())
             .map_err(|source| RemoteError::file("cannot write the diagnostics to stdout", &source))
+    }
+
+    /// `--dump-rom`: the daemon's copy of the mask ROM, written to the file `preflight`
+    /// opened, with the summary on stdout. A daemon that predates the command answers
+    /// `unknown command` and keeps the connection, which is said as what it means.
+    fn dump_rom(&mut self, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), RemoteError> {
+        let index = self.wire_index()?;
+        let Some(path) = self.plan.images.rom.clone() else {
+            return Err(disagreement("--dump-rom reached the wire with no path behind it"));
+        };
+        self.say(
+            &format!(
+                "Reading the mask ROM of device {index} from {} into {}.",
+                self.at,
+                path.display()
+            ),
+            err,
+        );
+        self.send(&Request::DumpRom { index }, doing::DUMP_ROM)?;
+        let rom = match self.finish(doing::DUMP_ROM, err) {
+            Ok(rom) => rom,
+            Err(RemoteError::Refused(message)) if message.ends_with(": unknown command") => {
+                return Err(RemoteError::Refused(format!(
+                    "the daemon at {} predates --dump-rom; update it",
+                    self.at
+                )));
+            }
+            Err(other) => return Err(other),
+        };
+        if rom.len() != tdfu_core::addr::BOOTROM_LEN {
+            return Err(RemoteError::Protocol(format!(
+                "the daemon sent {} bytes of ROM, not {}",
+                rom.len(),
+                tdfu_core::addr::BOOTROM_LEN
+            )));
+        }
+        let Some(file) = self.loaded.rom.as_mut() else {
+            return Err(disagreement("--dump-rom reached the wire with no open file behind it"));
+        };
+        file.write_all(&rom)
+            .and_then(|()| file.flush())
+            .map_err(|source| RemoteError::file("cannot write the ROM dump", &source))?;
+        write!(out, "{}", crate::render::rom_summary(&path, &rom))
+            .and_then(|()| out.flush())
+            .map_err(|source| RemoteError::file("cannot write the ROM summary to stdout", &source))
     }
 
     /// `-b`, and the implicit form in front of every transfer.

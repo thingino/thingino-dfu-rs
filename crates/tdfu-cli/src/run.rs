@@ -221,7 +221,8 @@ const fn not_implemented(action: &Action) -> Option<&'static str> {
         | Action::Verify
         | Action::Read
         | Action::Reboot
-        | Action::Diag => None,
+        | Action::Diag
+        | Action::DumpRom => None,
     }
 }
 
@@ -241,7 +242,7 @@ pub(crate) const fn class_of(action: &Action) -> OpClass {
     match action {
         // `exit.rs` already documents listing as a device-class operation, alongside
         // init, bootstrap, probe and diag.
-        Action::List | Action::Diag | Action::Bootstrap(_) => OpClass::Device,
+        Action::List | Action::Diag | Action::DumpRom | Action::Bootstrap(_) => OpClass::Device,
         Action::Erase | Action::Write | Action::Verify | Action::Read | Action::Reboot => OpClass::Transfer,
     }
 }
@@ -342,6 +343,7 @@ where
             Action::Read => self.read(err).await,
             Action::Reboot => self.reboot(err).await,
             Action::Diag => self.diag(out, err).await,
+            Action::DumpRom => self.dump_rom(out, err).await,
         }
     }
 
@@ -374,6 +376,37 @@ where
         let report = ops::diag(&transport, self.clock).await?;
 
         writeln!(out, "{report}")?;
+        out.flush()?;
+        Ok(())
+    }
+
+    /// `--dump-rom`: the mask ROM into the file `preflight` already opened.
+    ///
+    /// Read-only and bootrom-only, like `--diag`: the stage check is `ops::dump_rom`'s.
+    /// The file is written only once all of the ROM has arrived, so a failed read
+    /// leaves nothing partial behind. The summary is on stdout and nothing else is.
+    async fn dump_rom(&mut self, out: &mut dyn Write, err: &mut dyn Write) -> tdfu_core::Result<()> {
+        let device = target::pick(self.backend, &self.plan.target).await?;
+        self.warn_if_ambiguous(&device, err)?;
+        writeln!(err, "Reading the mask ROM of device {}.", device.index)?;
+        let transport = self.backend.open(&device.id).await?;
+
+        let rom = ops::dump_rom(&transport, self.clock).await?;
+
+        let file = self
+            .loaded
+            .rom
+            .as_mut()
+            .ok_or_else(|| missing_preflight("--dump-rom"))?;
+        file.write_all(&rom)?;
+        file.flush()?;
+        let path = self
+            .plan
+            .images
+            .rom
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new(""));
+        write!(out, "{}", render::rom_summary(path, &rom))?;
         out.flush()?;
         Ok(())
     }
@@ -987,6 +1020,63 @@ mod tests {
         assert!(err.contains("eFuse"), "the one context line is not on stderr: {err:?}");
         assert!(!err.contains("1003"), "the report leaked onto stderr: {err:?}");
         assert_eq!(backend.opened(), vec![0], "exactly one device was opened");
+        Ok(())
+    }
+
+    /// `--dump-rom` writes the whole ROM to the file and prints the summary on stdout.
+    #[test]
+    fn the_dump_rom_arm_writes_the_file_and_prints_the_digests() -> TestResult {
+        let scratch = Scratch::new("dump-rom")?;
+        let target_path = scratch.write("rom.bin", b"")?;
+        // Synthetic content: the repository carries no ROM bytes.
+        let rom: Vec<u8> = (0..tdfu_core::addr::BOOTROM_LEN)
+            .map(|index| u8::try_from(index % 253).unwrap_or_default())
+            .collect();
+        let backend = FakeBackend::new(vec![FakeBackend::rom_bootrom(rom.clone())]);
+        let plan = plan_with(
+            vec![Action::DumpRom],
+            target(),
+            Images {
+                rom: Some(target_path.clone()),
+                ..Images::default()
+            },
+        )?;
+
+        let (out, err) = drive(&backend, &plan)?;
+
+        assert_eq!(std::fs::read(&target_path)?, rom);
+        let digests = tdfu_core::ops::rom_digests(&rom);
+        assert!(out.contains("32768 bytes"), "{out}");
+        assert!(out.contains(&format!("md5:     {}", digests.md5)), "{out}");
+        assert!(out.contains(&format!("sha256:  {}", digests.sha256)), "{out}");
+        assert!(err.contains("mask ROM"), "{err}");
+        assert!(!err.contains(&digests.md5), "the summary leaked onto stderr: {err}");
+        Ok(())
+    }
+
+    /// A gadget is refused with exit 1 and the file is never written.
+    #[test]
+    fn the_dump_rom_arm_surfaces_the_stage_gate() -> TestResult {
+        let scratch = Scratch::new("dump-rom-gate")?;
+        let target_path = scratch.write("rom.bin", b"keep")?;
+        let backend = FakeBackend::new(vec![FakeBackend::gadget()]);
+        let plan = plan_with(
+            vec![Action::DumpRom],
+            target(),
+            Images {
+                rom: Some(target_path.clone()),
+                ..Images::default()
+            },
+        )?;
+        let (failure, out, _) = drive_err(&backend, &plan)?;
+        assert!(failure.to_string().contains("bootrom"), "{failure}");
+        assert_eq!(failure.exit_code(), DEVICE);
+        assert!(out.is_empty());
+        assert_eq!(
+            std::fs::read(&target_path)?,
+            b"keep",
+            "a refused dump leaves the file alone"
+        );
         Ok(())
     }
 

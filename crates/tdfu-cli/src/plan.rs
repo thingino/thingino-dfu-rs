@@ -34,6 +34,8 @@ pub enum Action {
     List,
     /// `--diag`: read-only eFuse / serial / secure-boot dump.
     Diag,
+    /// `--dump-rom`: read-only copy of the 32 KiB mask ROM into a file.
+    DumpRom,
     /// `-b`, or the auto-bootstrap that goes in front of every transfer.
     Bootstrap(BootstrapTrigger),
     /// `--erase`: wipe the whole flash.
@@ -80,6 +82,7 @@ impl Action {
         match self {
             Self::List => 0,
             Self::Diag => 5,
+            Self::DumpRom => 6,
             Self::Bootstrap(_) => 10,
             Self::Erase => 20,
             Self::Write => 30,
@@ -98,6 +101,7 @@ impl Action {
         match self {
             Self::List => "-l",
             Self::Diag => "--diag",
+            Self::DumpRom => "--dump-rom",
             Self::Bootstrap(_) => "-b",
             Self::Erase => "--erase",
             Self::Write => "-w",
@@ -167,6 +171,8 @@ pub struct Images {
     pub write: Option<PathBuf>,
     /// `-r`: where to put what is read.
     pub read: Option<PathBuf>,
+    /// `--dump-rom`: where to put the mask ROM.
+    pub rom: Option<PathBuf>,
     /// `--spl`: a custom stage-1 image.
     pub spl: Option<PathBuf>,
     /// `--uboot`: a custom U-Boot image.
@@ -286,6 +292,17 @@ pub enum PlanError {
          Run them as two commands"
     )]
     DiagIsStandalone {
+        /// The flag it collided with.
+        with: String,
+    },
+
+    /// `--dump-rom` was given beside an operation.
+    #[error(
+        "--dump-rom is a standalone read-only dump and cannot run with {with}: \
+         it needs a device in the bootrom, and {with} needs the U-Boot DFU gadget. \
+         Run them as two commands"
+    )]
+    DumpRomIsStandalone {
         /// The flag it collided with.
         with: String,
     },
@@ -420,6 +437,7 @@ mod tests {
         let ordinals: Vec<u8> = [
             Action::List,
             Action::Diag,
+            Action::DumpRom,
             Action::Bootstrap(BootstrapTrigger::Requested),
             Action::Erase,
             Action::Write,

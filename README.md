@@ -24,6 +24,8 @@ built from.
 - Reads the flash, writes an image with an optional read-back verify, erases, and reboots,
   all over DFU.
 - Reads the eFuse, serial and secure-boot state of a bootrom device, read-only (`--diag`).
+- Saves the 32 KiB bootrom of a bootrom device to a file, read-only (`--dump-rom FILE`);
+  the web flasher offers it only behind `?rom` in the URL.
 - Does all of it locally over USB, through a daemon on another machine, or from a browser.
 
 ## Install
@@ -95,6 +97,7 @@ thingino-dfu -w image.bin --verify      # write, then read back and compare
 thingino-dfu --erase -w image.bin       # erase the whole flash first (NAND, or a smaller image)
 thingino-dfu -w image.bin --reboot      # reboot when everything else is done
 thingino-dfu --diag                     # eFuse, serial and secure-boot state, read-only
+thingino-dfu --dump-rom bootrom.bin     # the 32 KiB bootrom, read-only; prints its md5 and sha256
 ```
 
 Operations run in a fixed order whatever order they are typed in: bootstrap, erase, write,

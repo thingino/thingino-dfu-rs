@@ -710,6 +710,20 @@ impl Bar {
     }
 }
 
+/// What `--dump-rom` prints on stdout: where the ROM went, how big it is, and its two
+/// digests. One function so the local and the `--host` run say the same thing.
+#[must_use]
+pub fn rom_summary(path: &std::path::Path, rom: &[u8]) -> String {
+    let digests = tdfu_core::ops::rom_digests(rom);
+    format!(
+        "bootrom: {} bytes, saved to {}\nmd5:     {}\nsha256:  {}\n",
+        rom.len(),
+        path.display(),
+        digests.md5,
+        digests.sha256
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Bar, NONE_FOUND, Phase, Progress, render};
