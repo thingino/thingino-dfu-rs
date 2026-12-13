@@ -209,6 +209,12 @@ export class Engine {
         if (conf().failWith || !this._devices().some((x) => x.id === id)) return refuse('diag');
         return conf().diagText || 'Chip: stub\\nSecure boot: disabled';
     }
+
+    async dumpRom(id) {
+        record('dumpRom', id);
+        if (conf().failWith || !this._devices().some((x) => x.id === id)) return refuse('dumpRom');
+        return new Uint8Array(32768).map((_, i) => i % 251);
+    }
 }
 `;
 

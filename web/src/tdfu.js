@@ -197,3 +197,12 @@ export async function reboot(id) {
 export async function diag(id) {
     return (await ready()).diag(id);
 }
+
+/**
+ * The bootrom's 32 KiB mask ROM. Reached only through the page's hidden `?rom` flag.
+ * @param {number} id
+ * @returns {Promise<Uint8Array>}
+ */
+export async function dumpRom(id) {
+    return (await ready()).dumpRom(id);
+}

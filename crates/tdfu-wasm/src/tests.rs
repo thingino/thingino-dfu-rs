@@ -102,6 +102,7 @@ fn every_entry_point_is_public() {
     let _ = ops::erase::<crate::WebUsbTransport, crate::clock::JsSleeper>;
     let _ = ops::reboot::<crate::WebUsbTransport, crate::clock::JsSleeper>;
     let _ = ops::diag::<crate::WebUsbTransport, crate::clock::JsSleeper>;
+    let _ = ops::dump_rom::<crate::WebUsbTransport, crate::clock::JsSleeper>;
     let _ = ops::classify;
     let _ = ops::POST_STAGE1_SETTLE;
 

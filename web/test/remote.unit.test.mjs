@@ -385,3 +385,24 @@ test('a daemon that predates INFO is an answer, not an error line', async () => 
     assert.deepEqual(logs, [], 'the refusal is not shown as ERROR');
 });
 
+
+test('dumpRom posts command 0x0C with the index and returns the raw payload', async () => {
+    const rom = new Uint8Array(32768).map((_, i) => i % 251);
+    const seen = scriptDaemon([frame(RESP_OK, rom)]);
+    const { c } = client();
+    await c.connect('192.0.2.10:5050', '');
+    const got = await c.dumpRom(2);
+
+    assert.equal(seen.bodies[0][5], 0x0c);
+    assert.deepEqual([...payloadOf(seen.bodies[0])], [2]);
+    assert.equal(got.length, 32768);
+    assert.deepEqual([...got.subarray(0, 8)], [...rom.subarray(0, 8)]);
+});
+
+test('a daemon that predates dumpRom refuses it and the client returns null', async () => {
+    scriptDaemon([frame(RESP_ERROR, 'unknown command')]);
+    const { c, logs } = client();
+    await c.connect('192.0.2.10:5050', '');
+    assert.equal(await c.dumpRom(0), null);
+    assert.ok(logs.some((line) => /unknown command/.test(line)), JSON.stringify(logs));
+});

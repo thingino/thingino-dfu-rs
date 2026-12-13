@@ -265,6 +265,10 @@
                     data-help="help_diag">
                     <i class="bi bi-info-circle me-1"></i> <span data-i18n="btn_diag">Info</span>
                 </button>
+                <!-- Hidden: revealed by ?rom in the URL (see doDumpRom). -->
+                <button id="btn-rom" class="btn btn-outline-secondary btn-sm d-none" onclick="doDumpRom()" disabled>
+                    <i class="bi bi-cpu me-1"></i> Dump bootrom
+                </button>
             </div>
             <div class="file-info mt-1" id="file-info"></div>
             <input type="file" id="firmware-file" accept=".bin" onchange="firmwareSelected(this)">

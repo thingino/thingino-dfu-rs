@@ -135,7 +135,7 @@ const SEAM_EXPORTS: [&str; 4] = ["default", "Engine", "variantNames", "version"]
 /// bindings, so `engine.write is not a function` first appears in the browser, mid-flash,
 /// with a device half written. It costs one string per name to find it here
 /// instead.
-const SEAM_METHODS: [&str; 12] = [
+const SEAM_METHODS: [&str; 13] = [
     "constructor",
     "setDebug",
     "requestDevice",
@@ -148,6 +148,7 @@ const SEAM_METHODS: [&str; 12] = [
     "erase",
     "reboot",
     "diag",
+    "dumpRom",
 ];
 
 /// Every name the glue exports at module level.
@@ -526,6 +527,9 @@ export class Engine {
     }
     diag(id) {
         return wasm.engine_diag(this.__wbg_ptr, id);
+    }
+    dumpRom(id) {
+        return wasm.engine_dumpRom(this.__wbg_ptr, id);
     }
     discover() {
         return wasm.engine_discover(this.__wbg_ptr);

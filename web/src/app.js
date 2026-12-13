@@ -242,6 +242,9 @@ function setState(state) {
     // Info/diag reads the eFuse on a bootrom device (same stage as Bootstrap);
     // it also stays live post-bootstrap when there's a cached readout to show.
     document.getElementById('btn-diag').disabled = !(canBoot || (lastDiagText && !busy));
+    // The hidden ROM dump reads the same stage as Info, and only exists behind ?rom.
+    var romBtn = document.getElementById('btn-rom');
+    if (romBtn) romBtn.disabled = !canBoot;
 
     updateReleaseFlash();
 
@@ -986,6 +989,38 @@ async function doDiag() {
     } else {
         showDiagModal(text && text.length ? text : 'Diag failed — see log.', false);
     }
+}
+
+/* The mask ROM dump is not part of the normal page: ?rom in the URL reveals its
+ * button, and nothing else about the page changes. */
+(function () {
+    var romBtn = document.getElementById('btn-rom');
+    if (romBtn && new URLSearchParams(location.search).has('rom')) romBtn.classList.remove('d-none');
+})();
+
+async function doDumpRom() {
+    if (inDfuMode) { log('The ROM can only be read from a bootrom device, not the DFU gadget', 'warn'); return; }
+    var data = null;
+    try {
+        if (backendMode === 'remote') {
+            if (!remoteReady()) { log('Connect to the daemon first', 'warn'); return; }
+            log('Reading the bootrom via daemon...');
+            data = await remoteClient.dumpRom(selectedRemoteIndex);
+        } else {
+            if (deviceId === null) { log('Connect a device first', 'warn'); return; }
+            log('Reading the bootrom...');
+            data = await tdfu.dumpRom(deviceId);
+        }
+    } catch (e) {
+        log('ROM dump error: ' + failureText(e), 'error'); console.error(e);
+        return;
+    }
+    if (!data || !data.length) { log('ROM dump failed - see log.', 'error'); return; }
+    var url = URL.createObjectURL(new Blob([data], { type: 'application/octet-stream' }));
+    var a = document.createElement('a'); a.href = url; a.download = 'bootrom.bin'; a.click();
+    URL.revokeObjectURL(url);
+    log('Bootrom saved as bootrom.bin (' + data.length + ' bytes)');
+    await logSha256(data);
 }
 
 function showDiagModal(text, cached) {
@@ -1874,7 +1909,7 @@ OVERLAYS.forEach(function (entry) {
 
 // Expose handlers referenced by HTML onclick/onchange attributes
 Object.assign(window, { connectDevice, doBootstrap, selectFirmware, firmwareSelected, doRead,
-                        doDiag, closeDiag, copyDiag, openAbout, closeAbout, setHelp, setDebug, setVerify, setReboot, setAdvanced, setReleases,
+                        doDiag, doDumpRom, closeDiag, copyDiag, openAbout, closeAbout, setHelp, setDebug, setVerify, setReboot, setAdvanced, setReleases,
                         openSettings, closeSettings, openWindowsHelp, closeWindowsHelp, saveSettings, toggleRemoteFields,
                         toggleAdvanced, customSplSelected, customUbootSelected, clearCustomBootloader,
                         selectRemoteDevice, toggleReleases, branchChanged, releaseChanged, flashFromRelease, addExtraFileRow,

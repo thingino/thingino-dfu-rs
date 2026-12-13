@@ -24,6 +24,8 @@ const CMD_REBOOT = 0x08;
  * version and whether it has a loader tree of its own. One that predates the
  * question answers "unknown command" and keeps serving. */
 const CMD_INFO = 0x0A;
+/* The bootrom's 32 KiB mask ROM, raw. A daemon that predates it answers "unknown command". */
+const CMD_DUMP_ROM = 0x0C;
 
 const RESP_OK = 0x00;
 const RESP_ERROR = 0x01;
@@ -306,6 +308,11 @@ export class RemoteClient {
         const body = await this._command(CMD_DIAG, new Uint8Array([deviceIndex & 0xff]));
         if (!body) return null;
         return stripOneNewline(new TextDecoder().decode(body));
+    }
+    /* The mask ROM as a Uint8Array, or null when the daemon refused (one that predates
+     * the command says "unknown command", which the log shows as the refusal it is). */
+    async dumpRom(deviceIndex) {
+        return await this._command(CMD_DUMP_ROM, new Uint8Array([deviceIndex & 0xff]));
     }
     /* Reset the SoC (used after a flash). The daemon runs tdfu_dfu_reboot, which
      * tolerates the reset disconnect and replies OK. False means it refused:

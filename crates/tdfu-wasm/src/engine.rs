@@ -703,6 +703,22 @@ impl Engine {
             outcome.map_err(|error| inner.reject_with(&error))
         })
     }
+
+    /// `dumpRom(id)`: the bootrom's 32 KiB mask ROM, as a `Uint8Array`. The page offers it
+    /// only behind a URL flag.
+    #[wasm_bindgen(js_name = dumpRom)]
+    pub fn dump_rom(&self, id: u32) -> Promise {
+        let inner = Rc::clone(&self.inner);
+        settle(async move {
+            let outcome = async {
+                let device = inner.transport(id).await?;
+                let rom = ops::dump_rom(&*device, &inner.clock).await?;
+                Ok(JsValue::from(Uint8Array::from(rom.as_slice())))
+            }
+            .await;
+            outcome.map_err(|error| inner.reject_with(&error))
+        })
+    }
 }
 
 /// Not a `#[wasm_bindgen]` block, on purpose.

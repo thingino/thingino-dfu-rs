@@ -276,8 +276,9 @@ async fn the_engine_hands_back_promises_and_never_throws_on_the_way_out() {
         engine.erase(0),
         engine.reboot(0),
         engine.diag(0),
+        engine.dump_rom(0),
     ];
-    assert_eq!(promises.len(), 10, "the ten operations of the frozen seam");
+    assert_eq!(promises.len(), 11, "the ten operations of the frozen seam, and dumpRom");
     for promise in promises {
         assert!(promise.is_instance_of::<Promise>());
         // Each is awaited rather than dropped: every one of them rejects here (Node has
