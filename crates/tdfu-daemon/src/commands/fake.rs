@@ -890,6 +890,15 @@ impl FakeBackend {
         }
     }
 
+    /// A bootrom scripted for a whole `--dump-rom`: the chunked ROM reads.
+    #[must_use]
+    pub fn rom_bootrom(rom: Vec<u8>) -> FakeDevice {
+        FakeDevice {
+            descriptors: bootrom_descriptors(1, 7, vec![4, 2]),
+            opens: Opens::Script(Box::new(move |descriptors| rom_script(descriptors.clone(), &rom))),
+        }
+    }
+
     /// A bootrom scripted for a whole forced bootstrap of the two images.
     #[must_use]
     pub fn bootstrappable_bootrom(stage1: Vec<u8>, uboot: Vec<u8>) -> FakeDevice {
@@ -1132,6 +1141,25 @@ fn detect_script(descriptors: DeviceDescriptors, regs: [u32; 3]) -> MockTranspor
     let device = read_register(device, addr::SOC_ID, regs[0]);
     let device = read_register(device, addr::SUBSOCTYPE1, regs[1]);
     let device = read_register(device, addr::SUBSOCTYPE2, regs[2]);
+    device.expecting(Call::ReleaseInterface(0), Reply::Done)
+}
+
+/// The whole of `ops::dump_rom`: claim, the ROM in `ROM_CHUNK` pieces, release.
+fn rom_script(descriptors: DeviceDescriptors, rom: &[u8]) -> MockTransport {
+    let mut device = claim(MockTransport::new(descriptors));
+    for (index, piece) in rom.chunks(tdfu_core::ops::ROM_CHUNK).enumerate() {
+        let at = addr::BOOTROM.get() + u32::try_from(index * tdfu_core::ops::ROM_CHUNK).unwrap_or_default();
+        device = device
+            .expecting(vendor_word(bootrom::request::SET_DATA_ADDR, at), Reply::Done)
+            .expecting(
+                vendor_word(
+                    bootrom::request::SET_DATA_LEN,
+                    u32::try_from(piece.len()).unwrap_or_default(),
+                ),
+                Reply::Done,
+            )
+            .expecting(Call::BulkIn { len: piece.len() }, Reply::Data(piece.to_vec()));
+    }
     device.expecting(Call::ReleaseInterface(0), Reply::Done)
 }
 

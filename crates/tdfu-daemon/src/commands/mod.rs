@@ -23,6 +23,7 @@ pub mod bootstrap;
 pub mod device;
 pub mod diag;
 pub mod discover;
+pub mod dump_rom;
 pub mod fields;
 pub mod read;
 pub mod reboot;
@@ -402,6 +403,7 @@ where
         }
         Request::Info => Ok(Reply::Ok(info(state).encode())),
         Request::Diag { index } => diag::handle(state, index).await,
+        Request::DumpRom { index } => dump_rom::handle(state, index).await,
         Request::Reboot { index } => reboot::handle(conn, state, index).await,
         // `Request` is `#[non_exhaustive]` and lives in another crate. A command added
         // to the protocol without a handler here answers `unknown command` rather

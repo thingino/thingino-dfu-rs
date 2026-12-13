@@ -72,6 +72,7 @@ pub fn spawn(gate: std::sync::Arc<Gate>, limit: Duration) -> std::io::Result<()>
                     tdfu_proto::Command::Discover
                         | tdfu_proto::Command::DiscoverPorts
                         | tdfu_proto::Command::Diag
+                        | tdfu_proto::Command::DumpRom
                         | tdfu_proto::Command::Reboot
                 ) {
                     quick
