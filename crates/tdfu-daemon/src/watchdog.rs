@@ -12,7 +12,7 @@
 
 use core::time::Duration;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use crate::commands::state::Gate;
@@ -34,10 +34,13 @@ const QUICK_LIMIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(5);
 
 static START: OnceLock<Instant> = OnceLock::new();
-static LAST: AtomicU64 = AtomicU64::new(0);
+// 32 bits of milliseconds, compared by wrapping subtraction: Xtensa (the ESP32 backpack)
+// has no 64-bit atomics, and a gap of 49 days is far past any limit.
+static LAST: AtomicU32 = AtomicU32::new(0);
 
-fn now_ms() -> u64 {
-    u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+#[allow(clippy::cast_possible_truncation)]
+fn now_ms() -> u32 {
+    START.get_or_init(Instant::now).elapsed().as_millis() as u32
 }
 
 /// Note that the operation in flight is alive.
@@ -48,7 +51,7 @@ pub fn beat() {
 /// How long since the last [`beat`].
 #[must_use]
 pub fn quiet_for() -> Duration {
-    Duration::from_millis(now_ms().saturating_sub(LAST.load(Ordering::Relaxed)))
+    Duration::from_millis(u64::from(now_ms().wrapping_sub(LAST.load(Ordering::Relaxed))))
 }
 
 /// Watch `gate` from a thread of its own: when a command has held the device for `limit`
