@@ -13,6 +13,9 @@ categories.workspace = true
 [dependencies]
 tdfu-usb.workspace = true
 thiserror.workspace = true
+# The digests printed beside a ROM dump, so every frontend reports the same two.
+md5 = { package = "md-5", version = "0.10", default-features = false }
+sha2 = { version = "0.10", default-features = false }
 
 [dev-dependencies]
 # The scripted transport the whole test suite runs against.

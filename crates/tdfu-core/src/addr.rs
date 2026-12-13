@@ -81,6 +81,13 @@ pub const fn is_kseg1(addr: u32) -> bool {
 /// (`ingenic-u-boot-xburst1/common/cmd_socinfo.c:46-50`).
 pub const SOC_ID: Kseg1 = Kseg1::from_phys(0x1300_002C);
 
+/// The bootrom's mask ROM, at physical `0x1FC00000` (the MIPS reset vector, kseg1
+/// `0xBFC00000`), [`BOOTROM_LEN`] bytes long. Reading it has no side effects.
+pub const BOOTROM: Kseg1 = Kseg1::from_phys(0x1FC0_0000);
+
+/// The mask ROM's size: 32 KiB.
+pub const BOOTROM_LEN: usize = 0x8000;
+
 /// `subsoctype1`. `sub1 = (subsoctype1 >> 16) & 0xFFFF`; the XBurst1 grade
 /// discriminator.
 pub const SUBSOCTYPE1: Kseg1 = Kseg1::from_phys(0x1354_0238);
@@ -137,6 +144,7 @@ const _: () = assert!(is_kseg1(SOC_ID.get()) && SOC_ID.get() == 0xB300_002C);
 const _: () = assert!(is_kseg1(SUBSOCTYPE1.get()) && SUBSOCTYPE1.get() == 0xB354_0238);
 const _: () = assert!(is_kseg1(SUBSOCTYPE2.get()) && SUBSOCTYPE2.get() == 0xB354_0250);
 const _: () = assert!(is_kseg1(T33_SELECTOR.get()) && T33_SELECTOR.get() == 0xB354_021C);
+const _: () = assert!(is_kseg1(BOOTROM.get()) && BOOTROM.get() == 0xBFC0_0000);
 const _: () = assert!(is_kseg1(EFUSE_WINDOW.get()) && EFUSE_WINDOW.get() == 0xB354_0200);
 // A physical address must never pass the guard.
 const _: () = assert!(!is_kseg1(0x1300_002C));
@@ -149,11 +157,11 @@ const _: () = assert!(is_kseg1(Kseg1::from_phys(0).get()));
 
 #[cfg(test)]
 mod tests {
-    use super::{EFUSE_WINDOW, Kseg1, SOC_ID, SUBSOCTYPE1, SUBSOCTYPE2, T33_SELECTOR, is_kseg1};
+    use super::{BOOTROM, EFUSE_WINDOW, Kseg1, SOC_ID, SUBSOCTYPE1, SUBSOCTYPE2, T33_SELECTOR, is_kseg1};
 
     #[test]
     fn det_addresses_are_kseg1() {
-        for addr in [SOC_ID, SUBSOCTYPE1, SUBSOCTYPE2, T33_SELECTOR, EFUSE_WINDOW] {
+        for addr in [SOC_ID, SUBSOCTYPE1, SUBSOCTYPE2, T33_SELECTOR, EFUSE_WINDOW, BOOTROM] {
             assert!(is_kseg1(addr.get()), "{addr} is not a kseg1 address");
         }
     }

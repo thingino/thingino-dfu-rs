@@ -113,7 +113,7 @@ pub async fn diag<T: LocalUsbTransport, C: Sleeper>(dev: &T, clock: &C) -> Resul
     // request, which only the mask ROM answers; sending one to a DFU gadget reaches a
     // device that is very possibly mid-flash, and gets back a stall the report would
     // then have to explain.
-    not_a_bootrom(dev)?;
+    not_a_bootrom(dev, "--diag reads the eFuse shadow through the mask ROM", "--diag")?;
 
     // Before the claim, exactly as the C does (`diag.c:103` then `:114`); `get_cpu_info`
     // manages its own claim fallback.
@@ -154,12 +154,12 @@ pub async fn diag<T: LocalUsbTransport, C: Sleeper>(dev: &T, clock: &C) -> Resul
 /// # Errors
 /// [`Error::Invalid`] naming what the device is and what to do about it. One sentence,
 /// as the C's is, because the operator's next action is the whole content of it.
-fn not_a_bootrom<T: LocalUsbTransport>(dev: &T) -> Result<()> {
+pub(super) fn not_a_bootrom<T: LocalUsbTransport>(dev: &T, reads: &str, rerun: &str) -> Result<()> {
     match classify(dev.descriptors()) {
         Some(Stage::Bootrom) => Ok(()),
         other => Err(Error::Invalid(format!(
-            "--diag reads the eFuse shadow through the mask ROM, and this device is {}; \
-             power-cycle it into the bootrom (hold the boot pin) and run --diag again",
+            "{reads}, and this device is {}; \
+             power-cycle it into the bootrom (hold the boot pin) and run {rerun} again",
             other.map_or_else(
                 || "not one this tool can place: its configuration descriptor came back empty".to_owned(),
                 |stage| format!("a {stage}, which answers no vendor requests")

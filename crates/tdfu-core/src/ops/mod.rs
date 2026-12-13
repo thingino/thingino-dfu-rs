@@ -35,6 +35,7 @@
 mod bootstrap;
 mod detect;
 mod diag;
+mod dump_rom;
 mod erase;
 mod probe;
 mod read;
@@ -45,6 +46,7 @@ mod write;
 pub use bootstrap::{POST_STAGE1_SETTLE, bootstrap, bootstrap_from};
 pub use detect::detect;
 pub use diag::diag;
+pub use dump_rom::{ROM_CHUNK, RomDigests, dump_rom, rom_digests};
 pub use erase::erase;
 pub use probe::{probe, probe_with_progress};
 pub use read::{read, read_to};
