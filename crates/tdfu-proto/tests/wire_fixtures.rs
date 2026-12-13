@@ -365,6 +365,21 @@ fn rpc_cancel_reply() -> Result<(), ProtoError> {
     Ok(())
 }
 
+/// `DUMP_ROM` (12): `[idx]`, or an empty payload meaning device 0; the OK payload is the
+/// raw 32 KiB ROM. A daemon that predates it answers `unknown command`.
+#[test]
+fn rpc_dump_rom_layout() -> Result<(), ProtoError> {
+    round_trip(&Request::DumpRom { index: 0 }, &[0x00])?;
+    round_trip(&Request::DumpRom { index: 7 }, &[0x07])?;
+    assert_eq!(
+        Request::decode(Command::DumpRom, &[])?,
+        Request::DumpRom { index: 0 },
+        "an empty DUMP_ROM payload is device 0"
+    );
+    assert_eq!(Command::DumpRom.wire_byte(), 12);
+    Ok(())
+}
+
 /// `DIAG`: `[idx]`, or an empty payload meaning device 0
 /// (`dfu-remote/main.c:744`).
 #[test]

@@ -79,6 +79,11 @@ pub enum Request {
         /// Device index. An empty payload means 0.
         index: u8,
     },
+    /// Read the mask ROM of the bootrom device at `index`.
+    DumpRom {
+        /// Device index. An empty payload means 0.
+        index: u8,
+    },
     /// Reboot the device at `index`.
     Reboot {
         /// Device index. An empty payload means 0.
@@ -101,6 +106,7 @@ impl Request {
             Self::Status => Command::Status,
             Self::Cancel => Command::Cancel,
             Self::Diag { .. } => Command::Diag,
+            Self::DumpRom { .. } => Command::DumpRom,
             Self::Reboot { .. } => Command::Reboot,
         }
     }
@@ -157,7 +163,7 @@ impl Request {
                     push_u8_prefixed(&mut out, "alt", alt)?;
                 }
             }
-            Self::Diag { index } | Self::Reboot { index } => out.push(*index),
+            Self::Diag { index } | Self::DumpRom { index } | Self::Reboot { index } => out.push(*index),
         }
         Ok(out)
     }
@@ -234,6 +240,9 @@ impl Request {
                 Self::Read { index, variant, alt }
             }
             Command::Diag => Self::Diag {
+                index: reader.optional_index(),
+            },
+            Command::DumpRom => Self::DumpRom {
                 index: reader.optional_index(),
             },
             Command::Reboot => Self::Reboot {
@@ -618,6 +627,18 @@ mod port_entry_tests {
         assert_eq!(Request::DiscoverPorts.encode()?, Vec::<u8>::new());
         assert_eq!(Request::decode(Command::DiscoverPorts, &[])?, Request::DiscoverPorts);
         assert!(Request::decode(Command::DiscoverPorts, &[0]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dump_rom_is_byte_12_with_an_optional_index() -> Result<(), ProtoError> {
+        assert_eq!(Command::DumpRom.wire_byte(), 12);
+        assert_eq!(Command::from_wire_byte(12)?, Command::DumpRom);
+        assert_eq!(Command::from_wire_byte(13), Err(ProtoError::UnknownCommand));
+        assert_eq!(Request::DumpRom { index: 3 }.encode()?, vec![3]);
+        assert_eq!(Request::decode(Command::DumpRom, &[])?, Request::DumpRom { index: 0 });
+        assert_eq!(Request::decode(Command::DumpRom, &[3])?, Request::DumpRom { index: 3 });
+        assert!(Request::decode(Command::DumpRom, &[3, 4]).is_err());
         Ok(())
     }
 }

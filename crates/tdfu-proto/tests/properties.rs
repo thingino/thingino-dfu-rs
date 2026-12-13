@@ -157,6 +157,7 @@ proptest! {
             Request::Status,
             Request::Cancel,
             Request::Diag { index },
+            Request::DumpRom { index },
             Request::Reboot { index },
             Request::Bootstrap {
                 index,

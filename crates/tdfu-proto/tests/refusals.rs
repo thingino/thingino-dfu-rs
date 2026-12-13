@@ -74,7 +74,7 @@ fn bytes_left_over_are_refused() {
         assert_eq!(Request::decode(command, &[0x00]), trailing, "{command:?}");
     }
     // One index byte and no more.
-    for command in [Command::Diag, Command::Reboot] {
+    for command in [Command::Diag, Command::DumpRom, Command::Reboot] {
         assert_eq!(Request::decode(command, &[0x00, 0x00]), trailing, "{command:?}");
     }
     // READ: an alt field, then junk.

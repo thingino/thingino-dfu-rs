@@ -6,7 +6,7 @@ use crate::error::ProtoError;
 /// (1) + `payload_len` (4).
 pub const HEADER_LEN: usize = 10;
 
-/// The eleven commands: the C's eight at protocol version 1; `Debug`, added so a client can
+/// The twelve commands: the C's eight at protocol version 1; `Debug`, added so a client can
 /// ask for the daemon's protocol narration over the wire; `Info`, so it can ask what
 /// the daemon is; and `DiscoverPorts`, a device list that carries each device's USB port.
 #[repr(u8)]
@@ -46,11 +46,14 @@ pub enum Command {
     /// plugged in. Replaces the connection's listing exactly as `Discover` does. A daemon
     /// that predates it answers "unknown command" and the connection continues.
     DiscoverPorts = 11,
+    /// Read the bootrom's 32 KiB mask ROM from the device at the index. The OK payload
+    /// is the raw ROM bytes. A daemon that predates it answers "unknown command".
+    DumpRom = 12,
 }
 
 impl Command {
     /// Every command, for exhaustive tests.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Discover,
         Self::Bootstrap,
         Self::Write,
@@ -62,6 +65,7 @@ impl Command {
         Self::Debug,
         Self::Info,
         Self::DiscoverPorts,
+        Self::DumpRom,
     ];
 
     /// The wire byte.
@@ -88,6 +92,7 @@ impl Command {
             9 => Self::Debug,
             10 => Self::Info,
             11 => Self::DiscoverPorts,
+            12 => Self::DumpRom,
             _ => return Err(ProtoError::UnknownCommand),
         })
     }
@@ -534,7 +539,12 @@ mod tests {
             Command::Info,
             "10 asks what the daemon is"
         );
-        assert!(Command::from_wire_byte(12).is_err(), "12 is not a command yet");
+        assert_eq!(
+            Command::from_wire_byte(12)?,
+            Command::DumpRom,
+            "12 reads the bootrom's mask ROM"
+        );
+        assert!(Command::from_wire_byte(13).is_err(), "13 is not a command yet");
         Ok(())
     }
 
