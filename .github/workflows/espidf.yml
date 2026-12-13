@@ -9,6 +9,7 @@ on:
     branches: [main]
     paths:
       - crates/tdfu-usb/**
+      - crates/tdfu-daemon/**
       - Cargo.toml
       - Cargo.lock
       - clippy.toml
@@ -16,6 +17,7 @@ on:
   pull_request:
     paths:
       - crates/tdfu-usb/**
+      - crates/tdfu-daemon/**
       - Cargo.toml
       - Cargo.lock
       - clippy.toml
@@ -141,12 +143,13 @@ jobs:
           key: espidf-build-${{ runner.os }}-${{ env.ESP_RUST_VERSION }}-${{ env.ESP_IDF_COMMIT }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: espidf-build-${{ runner.os }}-${{ env.ESP_RUST_VERSION }}-${{ env.ESP_IDF_COMMIT }}-
 
+      # tdfu-daemon is only checked: the backpack runs it, and Xtensa has no 64-bit atomics.
       # A plain check first: it runs esp-idf-sys's build, which installs the IDF's
       # compilers into ~/.espressif, so the toolchain cache is saved complete, and even
       # when the lint below fails.
       - name: Build ESP-IDF
         id: idf
-        run: cargo +esp check --locked -p tdfu-usb --target xtensa-esp32s3-espidf -Zbuild-std=std,panic_abort --all-features
+        run: cargo +esp check --locked -p tdfu-usb -p tdfu-daemon --target xtensa-esp32s3-espidf -Zbuild-std=std,panic_abort --all-features
 
       - name: Save the toolchains
         if: steps.toolchains.outputs.cache-hit != 'true'
