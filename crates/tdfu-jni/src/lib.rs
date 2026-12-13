@@ -1,7 +1,8 @@
 //! The Android frontend: JNI bindings over `tdfu-core`.
 //!
 //! `thingino-app` pins a `libtdfu-android-<ver>.tar.gz` with a fixed JNI signature, so
-//! the surface is the ten `Java_com_thingino_dfu_TdfuBridge_*` functions over the `jni`
+//! the surface is the ten `Java_com_thingino_dfu_TdfuBridge_*` functions (plus the additive
+//! `nativeDumpRom` the app does not declare yet) over the `jni`
 //! crate rather than `UniFFI`, which would mean regenerating the app side for no gain.
 //! The app must load this `.so` unchanged, so the symbol names, the `0`/`-1`
 //! returns, the callback signatures and the bundled-asset paths are the contract; the

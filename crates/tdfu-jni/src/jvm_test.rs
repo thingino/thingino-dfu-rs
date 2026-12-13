@@ -163,6 +163,18 @@ fn check_debug_announces_itself(env: &mut JNIEnv<'_>, class: &JClass<'_>) -> Res
     Ok(())
 }
 
+/// The additive `nativeDumpRom` fails like every other device-touching export on a bad fd.
+fn check_dump_rom_fails_on_a_bad_fd(env: &mut JNIEnv<'_>, out: &str) -> Result<(), String> {
+    let code = exports::Java_com_thingino_dfu_TdfuBridge_nativeDumpRom(
+        fresh_env(env)?,
+        null_class(),
+        BAD_FD,
+        env.new_string(out).map_err(err)?,
+    );
+    assert_eq!(code, -1);
+    Ok(())
+}
+
 /// A callback that throws leaves nothing pending on the thread.
 ///
 /// Both sinks are driven with a callback whose methods throw, and after each one the
@@ -317,6 +329,7 @@ fn the_jni_surface_delivers_to_a_java_callback() -> Result<(), String> {
         ),
         -1
     );
+    check_dump_rom_fails_on_a_bad_fd(env, &out)?;
     // `nativeBootstrap` reads its loaders from Android assets, absent on the host, so it
     // fails at "missing asset" - still -1, with a null AssetManager it never dereferences.
     assert_eq!(

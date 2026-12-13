@@ -390,6 +390,51 @@ pub extern "system" fn Java_com_thingino_dfu_TdfuBridge_nativeReboot<'local>(
     })
 }
 
+/// `nativeDumpRom` - read the bootrom's 32 KiB mask ROM from a device in the bootrom into
+/// `outputFile`. Not one of the ten the app calls today: an additive export the existing
+/// `TdfuBridge.kt` neither declares nor trips over. The file is created only after the
+/// whole ROM has been read.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_thingino_dfu_TdfuBridge_nativeDumpRom<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    fd: jint,
+    output_file: JString<'local>,
+) -> jint {
+    guard_int(|| {
+        let sink = JniSink;
+        let Some(output) = arg_string(&mut env, &output_file) else {
+            sink.log("ROM dump: no output file supplied");
+            return FAILURE;
+        };
+        sink.log("ROM dump (bootrom)...");
+        let Some(transport) = open_device(sink, fd) else {
+            return FAILURE;
+        };
+        let clock = BlockingClock;
+        callback::debug_log(|| format!("nativeDumpRom: fd={fd} output={output}"));
+        let rom = match crate::exec::block_on(ops::dump_rom(&transport, &clock)) {
+            Ok(rom) => rom,
+            Err(error) => {
+                sink.log(&format!("ROM dump failed: {error}"));
+                return FAILURE;
+            }
+        };
+        if let Err(error) = std::fs::write(&output, &rom) {
+            sink.log(&format!("cannot write {output}: {error}"));
+            return FAILURE;
+        }
+        let digests = ops::rom_digests(&rom);
+        sink.log(&format!(
+            "ROM dump: {} bytes, md5 {}, sha256 {}",
+            rom.len(),
+            digests.md5,
+            digests.sha256
+        ));
+        complete(sink, 0, "rom", "ROM dump complete!")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{guard_int, guard_void};
