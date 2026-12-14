@@ -173,12 +173,14 @@ const ANDROID_ABIS: [(&str, &str, &str); 2] = [
     ),
 ];
 
-/// The exact ten JNI exports every `libtdfu_jni.so` must carry and no others under the
-/// `Java_com_thingino_dfu_TdfuBridge_` prefix. Renaming the Kotlin package silently breaks
-/// statically registered JNI, so the drop-in asserts the full set rather than trusting the
-/// build (the C does the weaker `readelf --dyn-syms | grep -c`, `build-libtdfu-android.sh:79`).
+/// The exact JNI exports every `libtdfu_jni.so` must carry and no others under the
+/// `Java_com_thingino_dfu_TdfuBridge_` prefix: the ten the app resolves by name plus the
+/// additive `nativeDumpRom`, which the app does not declare. Renaming the Kotlin package
+/// silently breaks statically registered JNI, so the drop-in asserts the full set rather
+/// than trusting the build (the C does the weaker `readelf --dyn-syms | grep -c`,
+/// `build-libtdfu-android.sh:79`).
 const JNI_PREFIX: &str = "Java_com_thingino_dfu_TdfuBridge_";
-const JNI_EXPORTS: [&str; 10] = [
+const JNI_EXPORTS: [&str; 11] = [
     "Java_com_thingino_dfu_TdfuBridge_nativeSetCallback",
     "Java_com_thingino_dfu_TdfuBridge_nativeSetDebug",
     "Java_com_thingino_dfu_TdfuBridge_nativeDetectSoc",
@@ -189,6 +191,7 @@ const JNI_EXPORTS: [&str; 10] = [
     "Java_com_thingino_dfu_TdfuBridge_nativeWriteFirmware",
     "Java_com_thingino_dfu_TdfuBridge_nativeVerifyFirmware",
     "Java_com_thingino_dfu_TdfuBridge_nativeReboot",
+    "Java_com_thingino_dfu_TdfuBridge_nativeDumpRom",
 ];
 /// The JNI entry point. It is not under [`JNI_PREFIX`] and it is not optional: it is the
 /// only caller of the bridge's `store_vm`, so a `.so` missing it delivers no log line and
@@ -1114,7 +1117,7 @@ pub(crate) fn main(args: &[String]) -> Fallible {
     }
 
     // The symbol list a shell can compare an actual `.so` against, one per line and sorted.
-    // CI reads this rather than counting matches: a count of ten is still ten after an
+    // CI reads this rather than counting matches: a count is unchanged after an
     // export is renamed and another added, and a renamed export is an `UnsatisfiedLinkError`
     // on the app's first flash. One list, here, for CI and for the packaging step alike.
     if print_jni_symbols {
@@ -1453,7 +1456,7 @@ fn ndk_bin_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
 /// loader tree under `firmware/dfu/`.
 ///
 /// Each `.so` is stripped with the NDK's `llvm-strip --strip-unneeded` (as the C does), then
-/// two assertions run against the stripped file: exactly the ten JNI exports under the
+/// two assertions run against the stripped file: exactly the [`JNI_EXPORTS`] under the
 /// `Java_com_thingino_dfu_TdfuBridge_` prefix and no others (a renamed Kotlin package or a
 /// dropped export is caught here, not on a user's phone), and no `NEEDED` shared library
 /// outside the Android system set (a stray one means libusb or the core failed to link
@@ -1554,7 +1557,7 @@ fn parse_needed(line: &str) -> Option<String> {
     Some(rest[..end].to_owned())
 }
 
-/// Exactly the ten [`JNI_EXPORTS`] under the `Java_com_thingino_dfu_TdfuBridge_` prefix, no
+/// Exactly the [`JNI_EXPORTS`] under the `Java_com_thingino_dfu_TdfuBridge_` prefix, no
 /// more and none missing, plus [`JNI_ON_LOAD`]. `symbols` is the whole defined dynamic
 /// symbol list; anything that is neither of those (the odd runtime symbol) is ignored, the
 /// way the C's `grep 'Java_...TdfuBridge_'` is. Pure, so the fixture cases are pinned on the
@@ -1583,7 +1586,7 @@ fn check_jni_exports(symbols: &[String]) -> Result<(), String> {
     ))
 }
 
-/// Every symbol a `libtdfu_jni.so` must export: the ten the app resolves by name and the
+/// Every symbol a `libtdfu_jni.so` must export: the [`JNI_EXPORTS`] and the
 /// entry point that caches the `JavaVM` for them.
 fn required_jni_symbols() -> impl Iterator<Item = &'static str> {
     JNI_EXPORTS.iter().copied().chain(std::iter::once(JNI_ON_LOAD))
@@ -2286,13 +2289,13 @@ fn usage() -> String {
         Ok(())
     }
 
-    /// The symbol check over a fixture list: the ten pass amid noise a real `.so` carries,
+    /// The symbol check over a fixture list: the exports pass amid noise a real `.so` carries,
     /// a dropped export fails naming it, an extra `Java_...TdfuBridge_` export fails naming
     /// it. This is the logic; the real check runs at package time against the built `.so`,
     /// which the host cannot build.
     #[test]
-    fn exactly_the_ten_jni_exports_pass_and_extras_or_missing_fail() -> TestResult {
-        let ten: Vec<String> = super::JNI_EXPORTS.iter().map(|s| (*s).to_owned()).collect();
+    fn exactly_the_jni_exports_pass_and_extras_or_missing_fail() -> TestResult {
+        let exports: Vec<String> = super::JNI_EXPORTS.iter().map(|s| (*s).to_owned()).collect();
         let required: Vec<String> = super::required_jni_symbols().map(str::to_owned).collect();
 
         // The required set plus a symbol a stripped cdylib really carries.
@@ -2308,7 +2311,7 @@ fn usage() -> String {
 
         // Without `JNI_OnLoad` nothing caches the `JavaVM`, so every log and progress line
         // is dropped while the exports still answer 0 or -1. It is named, not counted.
-        let Err(message) = check_jni_exports(&ten) else {
+        let Err(message) = check_jni_exports(&exports) else {
             return Err("a .so without JNI_OnLoad must fail".into());
         };
         assert!(message.contains("JNI_OnLoad"), "{message}");

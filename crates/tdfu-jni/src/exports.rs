@@ -1,4 +1,5 @@
-//! The ten `Java_com_thingino_dfu_TdfuBridge_*` exports and `JNI_OnLoad`.
+//! The `Java_com_thingino_dfu_TdfuBridge_*` exports (the app's ten plus `nativeDumpRom`)
+//! and `JNI_OnLoad`.
 //!
 //! This is the drop-in surface: the symbol names, the `0`/`-1` returns, the empty string
 //! on a failed `String` return, and the two callback signatures are the contract with
@@ -121,7 +122,7 @@ fn bootstrap_blobs(fd: jint, stage1: &[u8], uboot: &[u8]) -> jint {
     complete(sink, code, "bootstrap", "DFU U-Boot running")
 }
 
-// ============================ the ten exports ============================
+// ============================== the exports ===============================
 
 /// `nativeSetCallback` - register (or, for null, clear) the log/progress callback.
 #[unsafe(no_mangle)]
