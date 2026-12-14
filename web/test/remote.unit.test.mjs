@@ -33,12 +33,12 @@ const RESP_LOG = 0x03;
 const RESP_DEBUG = 0x04;
 
 /** One response frame: the 10-byte header the daemon writes, then the body. */
-function frame(status, body) {
+function frame(status, body, version = 2) {
     const payload = typeof body === 'string' ? new TextEncoder().encode(body) : body || new Uint8Array(0);
     const out = new Uint8Array(10 + payload.length);
     const dv = new DataView(out.buffer);
     dv.setUint32(0, MAGIC);
-    out[4] = 1; // version
+    out[4] = version;
     out[5] = status;
     dv.setUint32(6, payload.length);
     out.set(payload, 10);
@@ -318,7 +318,7 @@ function oversizedHeader(plen) {
     const out = new Uint8Array(10);
     const dv = new DataView(out.buffer);
     dv.setUint32(0, MAGIC);
-    out[4] = 1;
+    out[4] = 2;
     out[5] = RESP_OK;
     dv.setUint32(6, plen);
     return out;
@@ -405,4 +405,93 @@ test('a daemon that predates dumpRom refuses it and the client returns null', as
     await c.connect('192.0.2.10:5050', '');
     assert.equal(await c.dumpRom(0), null);
     assert.ok(logs.some((line) => /unknown command/.test(line)), JSON.stringify(logs));
+});
+
+/**
+ * A `fetch` for a daemon that speaks `version` only: a request in any other
+ * version is answered with `version mismatch` under the daemon's own version
+ * byte, as the Rust and C daemons do, and everything else with `frames`.
+ */
+function scriptVersioned(version, frames) {
+    const seen = { versions: [], bodies: [] };
+    globalThis.fetch = async (url, options) => {
+        const body = new Uint8Array(options.body);
+        seen.versions.push(body[4]);
+        seen.bodies.push(body);
+        const queue = (body[4] === version ? frames : [frame(RESP_ERROR, 'version mismatch', version)]).slice();
+        return {
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            body: {
+                getReader() {
+                    return {
+                        async read() {
+                            return queue.length ? { done: false, value: queue.shift() } : { done: true };
+                        },
+                        cancel() {},
+                    };
+                },
+            },
+        };
+    };
+    return seen;
+}
+
+const ONE_DEVICE = (version) => frame(RESP_OK, new Uint8Array([1, 2, 0xa1, 0x08, 0xc3, 0x09, 0x00, 0x02]), version);
+
+test('a protocol 2 daemon is asked once, in 2, and nothing changes', async () => {
+    const seen = scriptVersioned(2, [ONE_DEVICE(2)]);
+    const { c } = client();
+    await c.connect('v2.example:5050', '');
+    assert.equal((await c.discover()).length, 1);
+    assert.deepEqual(seen.versions, [2]);
+    assert.equal(c.version, 2);
+});
+
+test('a protocol 1 daemon is asked again in 1, once, and remembered', async () => {
+    const seen = scriptVersioned(1, [ONE_DEVICE(1)]);
+    const { c } = client();
+    await c.connect('v1.example:5050', '');
+    assert.equal((await c.discover()).length, 1, 'the device list came through');
+    assert.deepEqual(seen.versions, [2, 1], 'one refusal, then the daemon\'s own protocol');
+    assert.equal(c.version, 1);
+
+    await c.discover();
+    assert.deepEqual(seen.versions, [2, 1, 1], 'probed once: the next command goes straight out in 1');
+
+    const { c: later } = client();
+    await later.connect('http://v1.example:5050', '');
+    await later.discover();
+    assert.deepEqual(seen.versions, [2, 1, 1, 1], 'a new client for the same daemon starts in 1');
+    assert.equal(seen.bodies[1][4], 1);
+});
+
+test('a write to a protocol 1 daemon is the old frame, verify byte and all', async () => {
+    const seen = scriptVersioned(1, [frame(RESP_OK, new Uint8Array(0), 1)]);
+    const { c } = client();
+    await c.connect('v1-write.example:5050', '');
+    assert.equal(await c.writeFirmware(0, 'unknown', new Uint8Array(16), true), true);
+    assert.deepEqual(seen.versions, [2, 1]);
+    const sent = seen.bodies[1];
+    assert.equal(sent[5], 0x03, 'CMD_WRITE');
+    assert.equal(sent[sent.length - 1], 1, 'the trailing byte is the plain verify flag');
+});
+
+test('an image protocol 1 cannot carry is refused before it is sent', async () => {
+    const seen = scriptVersioned(1, [frame(RESP_OK, new Uint8Array(0), 1)]);
+    const { c } = client();
+    await c.connect('v1-big.example:5050', '');
+    await c.info(); // settles the version: the refusal and the retry
+    const before = seen.versions.length;
+    await assert.rejects(c.writeFirmware(0, 'unknown', new Uint8Array(64 * 1024 * 1024), false), /protocol 1/);
+    assert.equal(seen.versions.length, before, 'nothing went on the wire');
+});
+
+test('a daemon from another protocol is named, not retried', async () => {
+    const seen = scriptVersioned(3, [ONE_DEVICE(3)]);
+    const { c } = client();
+    await c.connect('v3.example:5050', '');
+    await assert.rejects(c.discover(), /speaks protocol version 3; this page speaks 2/);
+    assert.deepEqual(seen.versions, [2]);
 });

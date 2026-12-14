@@ -50,6 +50,12 @@ pub const MAGIC: u32 = 0x5444_4655;
 /// first frame, before anything touches a device.
 pub const VERSION: u8 = 2;
 
+/// Protocol version 1, still spoken by the ESP32 backpacks in the field and by daemons
+/// built before version 2. A client may speak it to such a daemon (the frames differ
+/// only in this byte, the `WRITE` payload cap and `WRITE`'s flags byte, which at version
+/// 1 is the verify byte alone); this crate's daemon does not.
+pub const LEGACY_VERSION: u8 = 1;
+
 /// 64 MiB, in both directions, for every command but `WRITE` requests and `READ` replies.
 pub const MAX_PAYLOAD: u32 = 64 * 1024 * 1024;
 

@@ -1492,7 +1492,7 @@ fn an_unresolvable_host_is_not_a_refused_port() -> TestResult {
 #[test]
 fn a_daemon_of_another_version_says_so_in_one_line() -> TestResult {
     let mut header = tdfu_proto::MAGIC.to_be_bytes().to_vec();
-    header.push(1); // the old protocol
+    header.push(3); // a protocol from the future
     header.push(Status::Ok.wire_byte());
     header.extend_from_slice(&0_u32.to_be_bytes());
     let daemon = FakeDaemon::start(false, vec![vec![Step::Raw(header)]])?;
@@ -1505,8 +1505,8 @@ fn a_daemon_of_another_version_says_so_in_one_line() -> TestResult {
     assert_eq!(
         message,
         format!(
-            "the daemon at 127.0.0.1:{} speaks protocol version 1; this client speaks 2. \
-             The two are not interchangeable — update whichever is older",
+            "the daemon at 127.0.0.1:{} speaks protocol version 3; this client speaks 2. \
+             The two are not interchangeable: update whichever is older",
             plan.remote.as_ref().map_or(0, |remote| remote.port)
         )
     );
@@ -3176,5 +3176,195 @@ fn a_port_is_followed_through_the_reenumeration() -> TestResult {
         "waited once for the port to come back: {:?}",
         outcome.slept
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// A protocol 1 daemon (ESP32 backpack firmware, `dfu-remote` before version 2).
+// ---------------------------------------------------------------------------
+
+/// A plain `DISCOVER` payload (no ports): one T31X DFU gadget.
+fn t31x_gadget_legacy() -> Result<Vec<u8>, &'static str> {
+    Ok(DeviceEntry {
+        bus: 1,
+        address: 7,
+        vendor: 0xA108,
+        product: 0xC309,
+        stage: 2,
+        variant: WireVariant::from_name("t31x").ok_or("t31x has a wire name")?,
+    }
+    .encode()
+    .to_vec())
+}
+
+/// What a protocol 1 daemon answers `INFO` with: no image limit, no erase-first.
+fn info_v1() -> Vec<Step> {
+    vec![Step::Ok(
+        tdfu_proto::DaemonInfo::new("2.1.1", tdfu_proto::Loaders::Tree).encode(),
+    )]
+}
+
+/// The first request is sent in protocol 2, refused, and sent again in protocol 1 on a
+/// new connection. The version is learnt once: the listing is the old one, without ports.
+#[test]
+fn a_protocol_1_daemon_is_listed_after_one_refusal() -> TestResult {
+    let daemon = FakeDaemon::start_legacy(
+        false,
+        vec![
+            vec![Step::Fail("unknown command".to_owned())],
+            vec![Step::Ok(t31x_bootrom_legacy()?)],
+        ],
+    )?;
+    let outcome = drive(&plan_for(daemon.port(), &["-l"])?);
+    let transcript = daemon.transcript()?;
+    assert!(outcome.result.is_ok(), "{:?}", outcome.refusal());
+    assert_eq!(transcript.refused, vec![tdfu_proto::VERSION], "asked in 2 first, once");
+    assert_eq!(
+        commands_of(&transcript),
+        vec![Command::DiscoverPorts.wire_byte(), Command::Discover.wire_byte()]
+    );
+    assert!(
+        outcome.out.contains("bootrom") && !outcome.out.contains("Port"),
+        "{}",
+        outcome.out
+    );
+    assert_eq!(
+        outcome.err.matches("speaks protocol 1").count(),
+        1,
+        "said once: {}",
+        outcome.err
+    );
+    Ok(())
+}
+
+/// The token handshake is refused in protocol 2 too, and repeated in protocol 1.
+#[test]
+fn a_protocol_1_daemon_with_a_token_is_reached() -> TestResult {
+    let daemon = FakeDaemon::start_legacy(true, vec![vec![Step::Ok(ok())], vec![Step::Ok(t31x_bootrom_legacy()?)]])?;
+    let outcome = drive(&plan_for(daemon.port(), &["--token", "s3cret", "-l"])?);
+    let transcript = daemon.transcript()?;
+    assert!(outcome.result.is_ok(), "{:?}", outcome.refusal());
+    // The version was settled by the handshake, so ports were never asked for.
+    assert_eq!(commands_of(&transcript), vec![Command::Discover.wire_byte()]);
+    assert_eq!(transcript.refused, vec![tdfu_proto::VERSION]);
+    assert_eq!(transcript.token.as_deref(), Some(&b"s3cret"[..]));
+    Ok(())
+}
+
+/// `--usb-port` is never answered by falling back to the index.
+#[test]
+fn a_port_against_a_protocol_1_daemon_is_refused_naming_the_protocol() -> TestResult {
+    let scratch = Scratch::new("remote-v1-port")?;
+    let dump = scratch.path("dump.bin");
+    let daemon = FakeDaemon::start_legacy(
+        false,
+        vec![
+            vec![Step::Fail("unknown command".to_owned())],
+            vec![Step::Ok(t31x_bootrom_legacy()?)],
+        ],
+    )?;
+    let outcome = drive(&plan_for(
+        daemon.port(),
+        &["-r", &dump.display().to_string(), "--usb-port", "1-1.2"],
+    )?);
+    let transcript = daemon.transcript()?;
+    let (message, _code) = outcome.refusal()?;
+    assert!(
+        message.contains("protocol 1") && message.contains("USB ports"),
+        "{message}"
+    );
+    assert!(
+        !commands_of(&transcript).contains(&Command::Read.wire_byte()),
+        "nothing was read from a guessed device"
+    );
+    Ok(())
+}
+
+/// `--erase -w` to a protocol 1 daemon is the old pair: the erase token, then the image,
+/// with the verify byte and no flag bit the daemon would misread.
+#[test]
+fn an_erase_and_write_to_a_protocol_1_daemon_is_two_commands() -> TestResult {
+    let scratch = Scratch::new("remote-v1-erase")?;
+    let image = scratch.write("fw.bin", &[0xA5; 8])?;
+    let daemon = FakeDaemon::start_legacy(
+        false,
+        vec![
+            vec![Step::Fail("unknown command".to_owned())],
+            vec![Step::Ok(t31x_gadget_legacy()?)],
+            info_v1(),
+            vec![Step::Ok(ok())],
+            vec![Step::Ok(ok())],
+        ],
+    )?;
+    let plan = plan_for(
+        daemon.port(),
+        &["--erase", "-w", &image.display().to_string(), "--verify"],
+    )?;
+    let outcome = drive(&plan);
+    let transcript = daemon.transcript()?;
+    assert!(outcome.result.is_ok(), "{:?}", outcome.refusal());
+    assert_eq!(
+        commands_of(&transcript),
+        vec![
+            Command::DiscoverPorts.wire_byte(),
+            Command::Discover.wire_byte(),
+            Command::Info.wire_byte(),
+            Command::Write.wire_byte(),
+            Command::Write.wire_byte()
+        ]
+    );
+    let writes: Vec<&Vec<u8>> = transcript
+        .requests
+        .iter()
+        .filter(|(command, _)| *command == Command::Write.wire_byte())
+        .map(|(_, payload)| payload)
+        .collect();
+    assert!(
+        writes[0].windows(5).any(|w| w == b"erase"),
+        "the first write is the erase token"
+    );
+    assert_eq!(writes[1].last(), Some(&1), "verify is the plain trailing byte 1");
+    Ok(())
+}
+
+/// What the daemon cannot check beforehand the client checks before the erase: an image
+/// the 64 MiB wire cannot carry once its fields are counted never reaches it.
+#[test]
+fn an_image_a_protocol_1_wire_cannot_carry_is_refused_before_the_erase() -> TestResult {
+    let scratch = Scratch::new("remote-v1-big")?;
+    let len = tdfu_proto::MAX_PAYLOAD as usize - 4;
+    let image = scratch.write("fw.bin", &vec![0_u8; len])?;
+    let daemon = FakeDaemon::start_legacy(
+        false,
+        vec![
+            vec![Step::Fail("unknown command".to_owned())],
+            vec![Step::Ok(t31x_gadget_legacy()?)],
+            info_v1(),
+        ],
+    )?;
+    let plan = plan_for(daemon.port(), &["--erase", "-w", &image.display().to_string()])?;
+    let outcome = drive(&plan);
+    let transcript = daemon.transcript()?;
+    let (message, _code) = outcome.refusal()?;
+    assert!(
+        message.contains("protocol 1") && message.contains("nothing was erased"),
+        "{message}"
+    );
+    assert!(
+        !commands_of(&transcript).contains(&Command::Write.wire_byte()),
+        "no write of any kind went out"
+    );
+    Ok(())
+}
+
+/// The protocol 2 path is untouched: no refusal, no reconnect, a second `INFO` not asked.
+#[test]
+fn a_protocol_2_daemon_is_asked_once_and_never_downgraded() -> TestResult {
+    let daemon = FakeDaemon::start(false, vec![vec![Step::Ok(ported(&[(7, 0, &[1, 2])]))]])?;
+    let outcome = drive(&plan_for(daemon.port(), &["-l"])?);
+    let transcript = daemon.transcript()?;
+    assert!(outcome.result.is_ok(), "{:?}", outcome.refusal());
+    assert!(transcript.refused.is_empty());
+    assert!(!outcome.err.contains("protocol 1"), "{}", outcome.err);
     Ok(())
 }

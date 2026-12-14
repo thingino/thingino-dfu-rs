@@ -9,6 +9,7 @@ on:
     branches: [main]
     paths:
       - crates/tdfu-usb/**
+      - crates/tdfu-daemon/**
       - Cargo.toml
       - Cargo.lock
       - clippy.toml
@@ -16,6 +17,7 @@ on:
   pull_request:
     paths:
       - crates/tdfu-usb/**
+      - crates/tdfu-daemon/**
       - Cargo.toml
       - Cargo.lock
       - clippy.toml
@@ -157,6 +159,11 @@ jobs:
             ~/esp/esp-idf
             ~/.espressif
           key: ${{ steps.toolchains.outputs.cache-primary-key }}
+
+      # The backpack links the daemon's library (dfu-remote itself is desktop-only), and
+      # Xtensa has no 64-bit atomics.
+      - name: Check the daemon library
+        run: cargo +esp check --locked -p tdfu-daemon --lib --target xtensa-esp32s3-espidf -Zbuild-std=std,panic_abort
 
       - name: Clippy (xtensa-esp32s3-espidf)
         run: >-
