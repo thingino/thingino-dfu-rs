@@ -143,6 +143,7 @@ pub async fn run<C: Sleeper>(
         chosen: Chosen::Operator,
         bar: Bar::new(),
         daemon_info: None,
+        legacy_noted: false,
     };
     // One line, on stderr, saying which machine did this. A pasted terminal that does not
     // say where a flash happened costs a round trip, and the local run's banner makes the
@@ -196,6 +197,8 @@ struct Session<'a> {
     bar: Bar,
     /// What the daemon said about itself, once asked ([`Session::daemon_info`]).
     daemon_info: Option<DaemonInfo>,
+    /// The protocol 1 note has been said ([`Session::note_legacy`]).
+    legacy_noted: bool,
 }
 
 /// A row of the daemon's listing, and the identity that listing gave it.
@@ -732,6 +735,13 @@ impl Session<'_> {
             Err(RemoteError::Refused(message)) if message.ends_with(": unknown command") => DaemonInfo::default(),
             Err(other) => return Err(other),
         };
+        let mut info = info;
+        if self.client.version() == tdfu_proto::LEGACY_VERSION {
+            // A version 1 daemon has no image limit field and no erase-first: whatever the
+            // text says, it is not honoured on this wire.
+            info.max_image = None;
+            info.erase_first = None;
+        }
         tracing::debug!(?info, "the daemon's answer");
         self.daemon_info = Some(info.clone());
         Ok(info)
@@ -745,15 +755,32 @@ impl Session<'_> {
     }
 
     /// Refuse a `-w` image this daemon would not take, before anything has happened.
+    ///
+    /// A protocol 1 daemon says nothing about its limits, so the client's own are the
+    /// whole check: no empty image, and none the 64 MiB wire cap cannot carry once the
+    /// write's own fields are counted. Both are what a version 2 daemon refuses for the
+    /// client; here nobody else will, and the erase comes first.
     fn check_write_fits(&mut self, err: &mut dyn Write) -> Result<(), RemoteError> {
         let Some(len) = self.loaded.write.as_ref().map(|image| image.len() as u64) else {
             return Ok(());
         };
+        let at = self.at.to_string();
+        if self.client.version() == tdfu_proto::LEGACY_VERSION {
+            if len == 0 {
+                return Err(RemoteError::refusal(format!(
+                    "the image for -w is empty; nothing was sent and nothing was erased (the daemon at {at} \
+                     speaks protocol 1 and would not have checked)"
+                )));
+            }
+            // [index][variant len][alt len][alt][image len][crc][verify], the variant empty.
+            let fields = 1 + 1 + 1 + alt_bytes(&self.plan.target.alt).len() as u64 + 4 + 4 + 1;
+            let limit = u64::from(tdfu_proto::MAX_PAYLOAD) - fields;
+            return image_too_big(len, limit, &format!("the protocol 1 daemon at {at}")).map_or(Ok(()), Err);
+        }
         let limit = self
             .daemon_info(err)?
             .max_image
             .unwrap_or_else(|| u64::from(tdfu_proto::MAX_PAYLOAD));
-        let at = self.at.to_string();
         image_too_big(len, limit, &format!("the daemon at {at}")).map_or(Ok(()), Err)
     }
 
@@ -771,6 +798,8 @@ impl Session<'_> {
         // The one step that can destroy what the write needs a place for: whatever this
         // daemon would refuse about the image is learned before the erase, not after.
         if self.plan.does(&Action::Write) {
+            // Asked first so the version the daemon speaks is settled before it is judged.
+            self.daemon_info(err)?;
             self.check_write_fits(err)?;
         }
         if self.erase_rides_the_write(err)? {
@@ -827,6 +856,9 @@ impl Session<'_> {
         // Taken, not borrowed: the image is up to 64 MiB and `Request::Write` owns its
         // payload, so moving it saves one whole copy. Nothing reads it afterwards —
         // `--verify` is this same command's trailing byte, not a second pass.
+        if self.client.version() == tdfu_proto::LEGACY_VERSION {
+            self.check_write_fits(err)?;
+        }
         let Some(image) = self.loaded.write.take() else {
             return Err(disagreement("-w reached the wire with no file behind it"));
         };
@@ -983,6 +1015,9 @@ impl Session<'_> {
                 "the daemon at {at} sent a device list this client cannot read: {source}"
             ))
         };
+        if self.client.version() == tdfu_proto::LEGACY_VERSION {
+            self.ports_supported = Some(false);
+        }
         if self.ports_supported != Some(false) {
             self.send(&Request::DiscoverPorts, doing::LIST)?;
             match self.finish(doing::LIST, err) {
@@ -1033,6 +1068,16 @@ impl Session<'_> {
         for attempt in 0..polls {
             self.devices = None;
             self.discover(err)?;
+            if self.ports_supported == Some(false) && self.client.version() == tdfu_proto::LEGACY_VERSION {
+                // Never the index instead: the row order moves as boards come and go, and
+                // that is the whole reason a port is asked for.
+                return Err(RemoteError::refusal(format!(
+                    "the daemon at {} speaks protocol 1, which cannot list USB ports, so it cannot tell which \
+                     device is at {port}: use a protocol 2 daemon, or name the device with -i from its -l \
+                     (and mind that the row order changes as boards come and go)",
+                    self.at
+                )));
+            }
             if self.ports_supported == Some(false) {
                 return Err(RemoteError::refusal(format!(
                     "the daemon at {} predates USB-port selection (it has no CMD_DISCOVER_PORTS), so it cannot \
@@ -1189,13 +1234,36 @@ impl Session<'_> {
 
     /// Pump log and progress frames, and hand back the OK payload.
     fn finish(&mut self, doing: &str, err: &mut dyn Write) -> Result<Vec<u8>, RemoteError> {
-        self.client.finish(doing, &mut self.bar, err)
+        let answered = self.client.finish(doing, &mut self.bar, err);
+        self.note_legacy(err);
+        answered
+    }
+
+    /// Say, once, that the daemon speaks protocol 1 and what that changes. The version is
+    /// known from the first answer on.
+    fn note_legacy(&mut self, err: &mut dyn Write) {
+        if self.legacy_noted || self.client.version() != tdfu_proto::LEGACY_VERSION {
+            return;
+        }
+        self.legacy_noted = true;
+        let at = self.at.to_string();
+        self.say(
+            &format!(
+                "note: the daemon at {at} speaks protocol 1 (an older dfu-remote or a backpack's firmware). It \
+                 cannot check an image or an erase before it acts and it lists no USB ports, so this client checks \
+                 the image itself first and sends --erase and -w as two commands. Update the daemon for the \
+                 checks."
+            ),
+            err,
+        );
     }
 
     /// Send a request carrying an image and render its answer while the image is still
     /// going out ([`Client::send_and_finish`]).
     fn send_and_finish(&mut self, request: &Request, doing: &str, err: &mut dyn Write) -> Result<Vec<u8>, RemoteError> {
-        self.client.send_and_finish(request, doing, &mut self.bar, err)
+        let answered = self.client.send_and_finish(request, doing, &mut self.bar, err);
+        self.note_legacy(err);
+        answered
     }
 
     /// `-d`: ask the daemon for its core's narration, so the run reads as a local one.

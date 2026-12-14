@@ -158,7 +158,15 @@ impl RequestHeader {
     /// Exactly [`HEADER_LEN`] bytes.
     #[must_use]
     pub fn encode(&self) -> [u8; HEADER_LEN] {
-        encode_header(self.command.wire_byte(), self.payload_len)
+        encode_header(self.command.wire_byte(), self.payload_len, crate::VERSION)
+    }
+
+    /// [`encode`](RequestHeader::encode) for a peer that speaks `version`: the frame is
+    /// the same but for the version byte. Only [`VERSION`](crate::VERSION) and
+    /// [`LEGACY_VERSION`](crate::LEGACY_VERSION) are protocols this crate knows.
+    #[must_use]
+    pub fn encode_for(&self, version: u8) -> [u8; HEADER_LEN] {
+        encode_header(self.command.wire_byte(), self.payload_len, version)
     }
 
     /// Validate magic, then version, then the command — **in that order**.
@@ -186,7 +194,7 @@ impl RequestHeader {
     /// [`ProtoError::BadMagic`], [`ProtoError::VersionMismatch`],
     /// [`ProtoError::PayloadTooLarge`] or [`ProtoError::UnknownCommand`].
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
-        let (kind, payload_len) = split_header(bytes)?;
+        let (kind, payload_len) = split_header(bytes, crate::VERSION)?;
         if exceeds_request_cap(kind, payload_len) {
             return Err(ProtoError::PayloadTooLarge);
         }
@@ -212,7 +220,7 @@ impl RequestHeader {
     /// # Errors
     /// As [`decode`](RequestHeader::decode), minus [`ProtoError::UnknownCommand`].
     pub fn announced_payload_len(bytes: &[u8]) -> Result<u32, ProtoError> {
-        let (kind, payload_len) = split_header(bytes)?;
+        let (kind, payload_len) = split_header(bytes, crate::VERSION)?;
         if exceeds_request_cap(kind, payload_len) {
             return Err(ProtoError::PayloadTooLarge);
         }
@@ -233,7 +241,7 @@ impl ResponseHeader {
     /// Exactly [`HEADER_LEN`] bytes.
     #[must_use]
     pub fn encode(&self) -> [u8; HEADER_LEN] {
-        encode_header(self.status.wire_byte(), self.payload_len)
+        encode_header(self.status.wire_byte(), self.payload_len, crate::VERSION)
     }
 
     /// Decode a response header: magic, then version, then the status.
@@ -257,7 +265,16 @@ impl ResponseHeader {
     /// [`ProtoError::BadMagic`], [`ProtoError::VersionMismatch`] or
     /// [`ProtoError::UnknownStatus`].
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
-        let (kind, payload_len) = split_header(bytes)?;
+        Self::decode_for(bytes, crate::VERSION)
+    }
+
+    /// [`decode`](ResponseHeader::decode) for a daemon that speaks `version`.
+    ///
+    /// # Errors
+    /// As [`decode`](ResponseHeader::decode), with `version` in place of
+    /// [`VERSION`](crate::VERSION).
+    pub fn decode_for(bytes: &[u8], version: u8) -> Result<Self, ProtoError> {
+        let (kind, payload_len) = split_header(bytes, version)?;
         Ok(Self {
             status: Status::from_wire_byte(kind)?,
             payload_len,
@@ -266,10 +283,10 @@ impl ResponseHeader {
 }
 
 /// `[magic BE][version][kind][payload_len BE]` — `protocol.h:47-59`.
-fn encode_header(kind: u8, payload_len: u32) -> [u8; HEADER_LEN] {
+fn encode_header(kind: u8, payload_len: u32, version: u8) -> [u8; HEADER_LEN] {
     let mut out = [0_u8; HEADER_LEN];
     out[0..4].copy_from_slice(&crate::MAGIC.to_be_bytes());
-    out[4] = crate::VERSION;
+    out[4] = version;
     out[5] = kind;
     out[6..10].copy_from_slice(&payload_len.to_be_bytes());
     out
@@ -279,7 +296,7 @@ fn encode_header(kind: u8, payload_len: u32) -> [u8; HEADER_LEN] {
 ///
 /// Returns the command-or-status byte and the announced payload length, both
 /// unvalidated — each direction judges those for itself.
-fn split_header(bytes: &[u8]) -> Result<(u8, u32), ProtoError> {
+fn split_header(bytes: &[u8], version: u8) -> Result<(u8, u32), ProtoError> {
     let Some(header) = bytes.get(..HEADER_LEN) else {
         return Err(ProtoError::Truncated);
     };
@@ -288,7 +305,7 @@ fn split_header(bytes: &[u8]) -> Result<(u8, u32), ProtoError> {
     if u32::from_be_bytes(magic) != crate::MAGIC {
         return Err(ProtoError::BadMagic);
     }
-    if header[4] != crate::VERSION {
+    if header[4] != version {
         return Err(ProtoError::VersionMismatch);
     }
     let mut len = [0_u8; 4];
@@ -329,10 +346,33 @@ mod tests {
     /// A header with the magic and version already right, so a test can spoil exactly
     /// one field.
     fn header(kind: u8, payload_len: u32) -> [u8; HEADER_LEN] {
-        super::encode_header(kind, payload_len)
+        super::encode_header(kind, payload_len, crate::VERSION)
     }
 
     /// `protocol.h:47-59`: 4 + 1 + 1 + 4, big-endian, no padding.
+    /// Protocol 1 frames differ from 2 in the version byte alone, and each side refuses the
+    /// other's.
+    #[test]
+    fn a_legacy_header_is_the_same_frame_with_version_one() -> Result<(), ProtoError> {
+        let request = RequestHeader {
+            command: Command::Discover,
+            payload_len: 0,
+        };
+        assert_eq!(
+            request.encode_for(crate::LEGACY_VERSION),
+            [b'T', b'D', b'F', b'U', 0x01, 0x01, 0, 0, 0, 0]
+        );
+        let reply = [b'T', b'D', b'F', b'U', 0x01, 0x01, 0, 0, 0, 0x10];
+        assert_eq!(ResponseHeader::decode(&reply), Err(ProtoError::VersionMismatch));
+        let decoded = ResponseHeader::decode_for(&reply, crate::LEGACY_VERSION)?;
+        assert_eq!((decoded.status, decoded.payload_len), (Status::Error, 0x10));
+        assert_eq!(
+            ResponseHeader::decode_for(&request.encode(), crate::LEGACY_VERSION),
+            Err(ProtoError::VersionMismatch)
+        );
+        Ok(())
+    }
+
     #[test]
     fn rpc_frame_header_bytes() -> Result<(), ProtoError> {
         let request = RequestHeader {

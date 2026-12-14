@@ -190,6 +190,10 @@ const AUTH_REFUSALS: [&str; 2] = ["auth: invalid token", "auth: bad handshake"];
 /// What every one of [`AUTH_REFUSALS`] begins with.
 const AUTH_PREFIX: &str = "auth: ";
 
+/// The largest first request kept to be sent again in protocol 1: a first request is a
+/// device list, a debug switch or an info question, never an image.
+const MAX_RESENT: usize = 1024;
+
 /// An open conversation with one daemon.
 #[derive(Debug)]
 pub struct Client {
@@ -217,6 +221,20 @@ pub struct Client {
     /// A field for the same reason `deadline` is one: a million frames is not a number a
     /// test can send, and a bound nothing can reach is a bound nothing pins.
     intermediate_budget: u64,
+    /// The protocol version on this connection's wire: [`tdfu_proto::VERSION`] until a
+    /// daemon answers in [`tdfu_proto::LEGACY_VERSION`], then that. Settled once, by
+    /// [`Client::header`] and [`Client::downgrade`], and kept for the life of the
+    /// connection, so a daemon is asked which one it speaks exactly once per run.
+    version: u8,
+    /// The token, kept to repeat the handshake on the reconnection that a version 1
+    /// daemon makes necessary.
+    token: Option<String>,
+    /// A daemon answered a frame in version 1: the header that said so is the signal
+    /// [`Client::finish`] and [`Client::connect_with`] act on.
+    legacy_seen: bool,
+    /// The conversation's first request, held until its first answer is whole, so that it
+    /// can be sent again in protocol 1 to a daemon that cannot read it in 2.
+    first: Option<Request>,
 }
 
 impl Client {
@@ -238,33 +256,7 @@ impl Client {
     /// because a 30 s deadline is one no test can wait out and an untestable deadline is
     /// how this one came to be pinned by nothing at all.
     fn connect_with(at: Address, token: Option<&str>, deadline: Duration) -> Result<Self, RemoteError> {
-        let addresses = resolve(&at)?;
-        let mut attempts = Vec::with_capacity(addresses.len());
-        let mut connected = None;
-        for address in addresses {
-            // Resolver order is kept: `getaddrinfo` puts IPv6 first under RFC 6724, so a
-            // dual-stacked daemon is reached over v6 and v4 is the fallback rather than
-            // the default (`cli/remote.c:100-113` says the same and means it).
-            match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
-                Ok(stream) => {
-                    connected = Some(stream);
-                    break;
-                }
-                Err(reason) => attempts.push(Attempt { address, reason }),
-            }
-        }
-        let Some(stream) = connected else {
-            return Err(connect_failed(&at, &attempts));
-        };
-        tracing::debug!(peer = ?stream.peer_addr().ok(), "connected");
-        keepalive(&stream);
-        // Armed once, for the life of the connection: every send goes through
-        // `write_all`, and a peer that stops reading is the one fault the read deadlines
-        // and the keepalive between them cannot see. A platform that refuses the option
-        // says so in the diagnostics rather than costing the run.
-        if let Err(source) = stream.set_write_timeout(Some(SEND_TIMEOUT)) {
-            tracing::debug!(%source, "no send deadline on this platform; a peer that stops reading may block");
-        }
+        let stream = open(&at)?;
 
         let mut client = Self {
             stream,
@@ -273,11 +265,45 @@ impl Client {
             awaiting_first_frame: token.is_none(),
             deadline,
             intermediate_budget: MAX_INTERMEDIATE_FRAMES,
+            version: tdfu_proto::VERSION,
+            token: token.map(str::to_owned),
+            legacy_seen: false,
+            first: None,
         };
-        if let Some(token) = token {
-            client.handshake(token)?;
+        if let Some(token) = token
+            && let Err(refused) = client.handshake(token)
+        {
+            if !client.legacy_seen {
+                return Err(refused);
+            }
+            client.downgrade()?;
         }
         Ok(client)
+    }
+
+    /// The protocol version this connection speaks.
+    #[must_use]
+    pub const fn version(&self) -> u8 {
+        self.version
+    }
+
+    /// The daemon answered in protocol 1: connect again and speak it.
+    ///
+    /// A version 1 daemon ends the connection after refusing a frame whose version it does
+    /// not know, so the answer is a new socket, a new handshake when there is a token, and
+    /// a first request sent again. Only the version byte of what this client sends
+    /// changes (and what a version 1 daemon does not do, which the session decides).
+    fn downgrade(&mut self) -> Result<(), RemoteError> {
+        tracing::debug!(at = %self.at, "the daemon speaks protocol 1; reconnecting to speak it");
+        let _ignored = self.stream.shutdown(Shutdown::Both);
+        self.stream = open(&self.at)?;
+        self.version = tdfu_proto::LEGACY_VERSION;
+        self.legacy_seen = false;
+        self.awaiting_first_frame = self.token.is_none();
+        if let Some(token) = self.token.clone() {
+            self.handshake(&token)?;
+        }
+        Ok(())
     }
 
     /// Where this client is talking to.
@@ -340,7 +366,7 @@ impl Client {
 
         let mut frame = Vec::with_capacity(6 + token.len());
         frame.extend_from_slice(&tdfu_proto::MAGIC.to_be_bytes());
-        frame.push(tdfu_proto::VERSION);
+        frame.push(self.version);
         frame.push(len);
         frame.extend_from_slice(token.as_bytes());
 
@@ -391,7 +417,10 @@ impl Client {
     /// one-byte prefix is refused rather than silently becoming a different, valid alt —
     /// the audit's `tdfu-proto` finding), or if the socket fails while sending.
     pub fn send(&mut self, request: &Request, doing: &str) -> Result<(), RemoteError> {
-        let (header, payload) = frame_of(request, doing)?;
+        let (header, payload) = frame_of(request, self.version, doing)?;
+        if self.awaiting_first_frame && self.first.is_none() && payload.len() <= MAX_RESENT {
+            self.first = Some(request.clone());
+        }
         self.write_all(&header, doing)?;
         if !payload.is_empty() {
             self.write_all(&payload, doing)?;
@@ -427,7 +456,7 @@ impl Client {
             self.send(request, doing)?;
             return self.finish(doing, bar, err);
         }
-        let (header, payload) = frame_of(request, doing)?;
+        let (header, payload) = frame_of(request, self.version, doing)?;
         let mut out = self
             .stream
             .try_clone()
@@ -488,6 +517,22 @@ impl Client {
     /// the far side, so the exit code is the running operation's class — and
     /// [`RemoteError::Protocol`] for everything else.
     pub fn finish(&mut self, doing: &str, bar: &mut Bar, err: &mut dyn Write) -> Result<Vec<u8>, RemoteError> {
+        match self.finish_once(doing, bar, err) {
+            // The daemon's first answer was a version 1 refusal of this client's version 2
+            // frame: nothing has happened on the far side. Speak its protocol instead.
+            Err(_) if self.legacy_seen && self.version == tdfu_proto::VERSION => {
+                let Some(request) = self.first.take() else {
+                    return Err(self.version_refusal());
+                };
+                self.downgrade()?;
+                self.send(&request, doing)?;
+                self.finish_once(doing, bar, err)
+            }
+            other => other,
+        }
+    }
+
+    fn finish_once(&mut self, doing: &str, bar: &mut Bar, err: &mut dyn Write) -> Result<Vec<u8>, RemoteError> {
         let header = self.until_final(doing, bar, err)?;
         match header.status {
             Status::Ok => {
@@ -751,7 +796,7 @@ impl Client {
     fn header(&mut self, doing: &str) -> Result<ResponseHeader, RemoteError> {
         let mut bytes = [0_u8; HEADER_LEN];
         self.fill_first_frame(&mut bytes, doing)?;
-        ResponseHeader::decode(&bytes).map_err(|source| match source {
+        ResponseHeader::decode_for(&bytes, self.version).map_err(|source| match source {
             ProtoError::BadMagic => RemoteError::protocol(format!(
                 "{} answered {doing} with a frame that does not begin with the TDFU magic: \
                  that port is answering, but not as a dfu-remote daemon",
@@ -760,24 +805,38 @@ impl Client {
             // **The check the C never makes** (`cli/remote.c:232` tests the magic only).
             // A daemon one version ahead sends frames whose headers decode and whose
             // payloads do not, so without this the failure lands somewhere else entirely.
-            ProtoError::VersionMismatch => RemoteError::protocol(format!(
-                "the daemon at {} speaks protocol version {}; this client speaks {}. \
-                 The two are not interchangeable — update whichever is older",
-                self.at,
-                bytes[4],
-                tdfu_proto::VERSION
-            )),
+            //
+            // A daemon that says 1 to this client's 2 is the one case with a way on: it
+            // is old, not wrong, and `finish` and the handshake read `legacy_seen` and
+            // speak its protocol. This message is what is left when they cannot.
+            ProtoError::VersionMismatch => {
+                self.legacy_seen = bytes[4] == tdfu_proto::LEGACY_VERSION && self.version == tdfu_proto::VERSION;
+                self.version_refusal_from(bytes[4])
+            }
             ProtoError::UnknownStatus => RemoteError::protocol(format!(
                 "the daemon at {} answered {doing} with response kind {}, which protocol version {} does not define",
-                self.at,
-                bytes[5],
-                tdfu_proto::VERSION
+                self.at, bytes[5], self.version
             )),
             other => RemoteError::protocol(format!(
                 "the daemon at {} sent a frame this client cannot read during {doing}: {other}",
                 self.at
             )),
         })
+    }
+
+    /// The refusal for a daemon whose protocol this client cannot speak.
+    fn version_refusal_from(&self, theirs: u8) -> RemoteError {
+        RemoteError::protocol(format!(
+            "the daemon at {} speaks protocol version {theirs}; this client speaks {}. \
+             The two are not interchangeable: update whichever is older",
+            self.at, self.version
+        ))
+    }
+
+    /// [`version_refusal_from`](Client::version_refusal_from) for a protocol 1 daemon that
+    /// answered after the request that could have been sent again was gone.
+    fn version_refusal(&self) -> RemoteError {
+        self.version_refusal_from(tdfu_proto::LEGACY_VERSION)
     }
 
     /// The payload of a final `RESP_OK`, already known to be within the cap.
@@ -943,6 +1002,7 @@ impl Client {
             return;
         }
         self.awaiting_first_frame = false;
+        self.first = None;
         let _ignored = self.stream.set_read_timeout(None);
     }
 
@@ -1046,21 +1106,33 @@ fn short_file(error: RemoteError, path: &std::path::Path, written: u64) -> Remot
 /// handshake and the first frame.
 /// A request as the header and payload that carry it, refused if the encoder refuses a
 /// field or the payload is over the cap.
-fn frame_of(request: &Request, doing: &str) -> Result<([u8; HEADER_LEN], Vec<u8>), RemoteError> {
+fn frame_of(request: &Request, version: u8, doing: &str) -> Result<([u8; HEADER_LEN], Vec<u8>), RemoteError> {
+    let legacy = version == tdfu_proto::LEGACY_VERSION;
+    if legacy && matches!(request, Request::Write { erase_first: true, .. }) {
+        return Err(RemoteError::protocol(format!(
+            "{doing} asks for the erase to ride the write, which protocol version 1 has no flag for; \
+             this is a bug in thingino-dfu, not in the command"
+        )));
+    }
     let payload = request
         .encode()
         .map_err(|source| RemoteError::protocol(format!("this client cannot put {doing} on the wire: {source}")))?;
     let Ok(payload_len) = u32::try_from(payload.len()) else {
-        return Err(too_big(doing, payload.len(), request.command()));
+        return Err(too_big(doing, payload.len(), request.command(), legacy));
     };
-    if tdfu_proto::exceeds_request_cap(request.command().wire_byte(), payload_len) {
-        return Err(too_big(doing, payload.len(), request.command()));
+    let over = if legacy {
+        tdfu_proto::exceeds_payload_cap(payload_len)
+    } else {
+        tdfu_proto::exceeds_request_cap(request.command().wire_byte(), payload_len)
+    };
+    if over {
+        return Err(too_big(doing, payload.len(), request.command(), legacy));
     }
     let header = RequestHeader {
         command: request.command(),
         payload_len,
     };
-    Ok((header.encode(), payload))
+    Ok((header.encode_for(version), payload))
 }
 
 fn timed_out(source: &io::Error) -> bool {
@@ -1093,6 +1165,39 @@ fn keepalive(stream: &TcpStream) {
     }
 }
 
+/// Resolve `at` and connect to the first address that answers, with the keepalive and the
+/// send deadline set.
+fn open(at: &Address) -> Result<TcpStream, RemoteError> {
+    let addresses = resolve(at)?;
+    let mut attempts = Vec::with_capacity(addresses.len());
+    let mut connected = None;
+    for address in addresses {
+        // Resolver order is kept: `getaddrinfo` puts IPv6 first under RFC 6724, so a
+        // dual-stacked daemon is reached over v6 and v4 is the fallback rather than
+        // the default (`cli/remote.c:100-113` says the same and means it).
+        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(reason) => attempts.push(Attempt { address, reason }),
+        }
+    }
+    let Some(stream) = connected else {
+        return Err(connect_failed(at, &attempts));
+    };
+    tracing::debug!(peer = ?stream.peer_addr().ok(), "connected");
+    keepalive(&stream);
+    // Armed once, for the life of the connection: every send goes through
+    // `write_all`, and a peer that stops reading is the one fault the read deadlines
+    // and the keepalive between them cannot see. A platform that refuses the option
+    // says so in the diagnostics rather than costing the run.
+    if let Err(source) = stream.set_write_timeout(Some(SEND_TIMEOUT)) {
+        tracing::debug!(%source, "no send deadline on this platform; a peer that stops reading may block");
+    }
+    Ok(stream)
+}
+
 /// Every address `--host` resolves to, in the resolver's order.
 fn resolve(at: &Address) -> Result<Vec<SocketAddr>, RemoteError> {
     let addresses: Vec<SocketAddr> = (at.host(), at.port())
@@ -1120,8 +1225,8 @@ fn resolve(at: &Address) -> Result<Vec<SocketAddr>, RemoteError> {
 /// sending it anyway trades a clear local message for `payload too large` and a dead
 /// socket. The arithmetic the user needs — how much of the cap the fields took — is in
 /// the message.
-fn too_big(doing: &str, len: usize, command: tdfu_proto::Command) -> RemoteError {
-    let cap = if command == tdfu_proto::Command::Write {
+fn too_big(doing: &str, len: usize, command: tdfu_proto::Command, legacy: bool) -> RemoteError {
+    let cap = if command == tdfu_proto::Command::Write && !legacy {
         tdfu_proto::MAX_WRITE_PAYLOAD
     } else {
         tdfu_proto::MAX_PAYLOAD

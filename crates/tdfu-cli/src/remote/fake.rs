@@ -110,6 +110,9 @@ pub struct Transcript {
     pub requests: Vec<(u8, Vec<u8>)>,
     /// Anything the server could not do. Empty is the happy path.
     pub trouble: Vec<String>,
+    /// For a [legacy](FakeDaemon::start_legacy) daemon: the version byte of the frame it
+    /// refused on the first connection, before it spoke protocol 1 on the second.
+    pub refused: Vec<u8>,
 }
 
 /// A scripted daemon on loopback.
@@ -128,9 +131,25 @@ impl FakeDaemon {
     /// # Errors
     /// Whatever binding loopback raises.
     pub fn start(expect_token: bool, script: Vec<Vec<Step>>) -> std::io::Result<Self> {
+        Self::spawn(expect_token, script, false)
+    }
+
+    /// A daemon that speaks protocol 1, as a backpack's firmware or an older `dfu-remote`
+    /// does: the first connection's first frame (the handshake when `expect_token`) is
+    /// answered, under a version 1 header, with `version mismatch` and the connection
+    /// closed, and the script is played to the client's second connection, where every
+    /// request must carry version 1.
+    ///
+    /// # Errors
+    /// Whatever binding loopback raises.
+    pub fn start_legacy(expect_token: bool, script: Vec<Vec<Step>>) -> std::io::Result<Self> {
+        Self::spawn(expect_token, script, true)
+    }
+
+    fn spawn(expect_token: bool, script: Vec<Vec<Step>>, legacy: bool) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
-        let handle = std::thread::spawn(move || serve(&listener, expect_token, script));
+        let handle = std::thread::spawn(move || serve(&listener, expect_token, script, legacy));
         Ok(Self {
             port,
             handle: Some(handle),
@@ -211,8 +230,16 @@ pub fn closed_port() -> std::io::Result<u16> {
 const PATIENCE: Duration = Duration::from_secs(2);
 
 /// Accept one client and play the script at it.
-fn serve(listener: &TcpListener, expect_token: bool, script: Vec<Vec<Step>>) -> Transcript {
+fn serve(listener: &TcpListener, expect_token: bool, script: Vec<Vec<Step>>, legacy: bool) -> Transcript {
     let mut transcript = Transcript::default();
+    let version = if legacy {
+        tdfu_proto::LEGACY_VERSION
+    } else {
+        tdfu_proto::VERSION
+    };
+    if legacy && !refuse_first_connection(listener, expect_token, &mut transcript) {
+        return transcript;
+    }
     let mut stream = match accept_one(listener) {
         Ok(stream) => stream,
         Err(trouble) => {
@@ -226,7 +253,7 @@ fn serve(listener: &TcpListener, expect_token: bool, script: Vec<Vec<Step>>) -> 
 
     let mut steps = script.into_iter();
     if expect_token {
-        match read_handshake(&mut stream) {
+        match read_handshake(&mut stream, version) {
             Ok(token) => transcript.token = Some(token),
             Err(trouble) => {
                 transcript.trouble.push(trouble);
@@ -237,14 +264,14 @@ fn serve(listener: &TcpListener, expect_token: bool, script: Vec<Vec<Step>>) -> 
             transcript.trouble.push("no script entry for the handshake".to_owned());
             return transcript;
         };
-        if !play(&mut stream, &reply, &mut transcript) {
+        if !play(&mut stream, &reply, &mut transcript, version) {
             return transcript;
         }
     }
 
     for reply in steps {
         let streamed = reply.iter().any(|step| matches!(step, Step::ReadPayload));
-        let unread = match read_request(&mut stream, streamed) {
+        let unread = match read_request(&mut stream, streamed, version) {
             Ok(Some((command, payload, unread))) => {
                 transcript.requests.push((command, payload));
                 unread
@@ -255,11 +282,46 @@ fn serve(listener: &TcpListener, expect_token: bool, script: Vec<Vec<Step>>) -> 
                 return transcript;
             }
         };
-        if !play_streamed(&mut stream, &reply, &mut transcript, unread) {
+        if !play_streamed(&mut stream, &reply, &mut transcript, unread, version) {
             return transcript;
         }
     }
     transcript
+}
+
+/// What a protocol 1 daemon does to a version 2 client's first frame: read it, answer
+/// `version mismatch` under its own version byte, and hang up. `false` means the fake
+/// could not, with the reason in `trouble`.
+fn refuse_first_connection(listener: &TcpListener, expect_token: bool, transcript: &mut Transcript) -> bool {
+    let mut stream = match accept_one(listener) {
+        Ok(stream) => stream,
+        Err(trouble) => {
+            transcript.trouble.push(trouble);
+            return false;
+        }
+    };
+    let _ignored = stream.set_read_timeout(Some(PATIENCE));
+    let mut opening = vec![0_u8; if expect_token { 6 } else { HEADER_LEN }];
+    if let Err(trouble) = fill(&mut stream, &mut opening) {
+        transcript.trouble.push(trouble);
+        return false;
+    }
+    transcript.refused.push(opening[4]);
+    let reply = if expect_token {
+        "auth: bad handshake"
+    } else {
+        "version mismatch"
+    };
+    let sent = stream.write_all(&frame(
+        tdfu_proto::LEGACY_VERSION,
+        Status::Error.wire_byte(),
+        reply.as_bytes(),
+    ));
+    if let Err(source) = sent {
+        transcript.trouble.push(format!("writing the refusal: {source}"));
+        return false;
+    }
+    true
 }
 
 /// Wait [`PATIENCE`] for one client, then give up and say so.
@@ -288,13 +350,13 @@ fn accept_one(listener: &TcpListener) -> Result<TcpStream, String> {
 }
 
 /// `[4 magic][1 version][1 len][token]`: the token handshake.
-fn read_handshake(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+fn read_handshake(stream: &mut TcpStream, version: u8) -> Result<Vec<u8>, String> {
     let mut head = [0_u8; 6];
     fill(stream, &mut head)?;
     if head[..4] != tdfu_proto::MAGIC.to_be_bytes() {
         return Err(format!("handshake magic was {:02X?}", &head[..4]));
     }
-    if head[4] != tdfu_proto::VERSION {
+    if head[4] != version {
         return Err(format!("handshake version was {}", head[4]));
     }
     let mut token = vec![0_u8; usize::from(head[5])];
@@ -308,7 +370,7 @@ type Arrived = (u8, Vec<u8>, Option<u32>);
 
 /// One request header and its payload; `None` when the client closed cleanly. With
 /// `header_only` the payload is left unread and its length is handed back instead.
-fn read_request(stream: &mut TcpStream, header_only: bool) -> Result<Option<Arrived>, String> {
+fn read_request(stream: &mut TcpStream, header_only: bool, version: u8) -> Result<Option<Arrived>, String> {
     let mut header = [0_u8; HEADER_LEN];
     match stream.read(&mut header) {
         Ok(0) => return Ok(None),
@@ -318,6 +380,9 @@ fn read_request(stream: &mut TcpStream, header_only: bool) -> Result<Option<Arri
     }
     if header[..4] != tdfu_proto::MAGIC.to_be_bytes() {
         return Err(format!("request magic was {:02X?}", &header[..4]));
+    }
+    if header[4] != version {
+        return Err(format!("request version was {}, not {version}", header[4]));
     }
     let mut len = [0_u8; 4];
     len.copy_from_slice(&header[6..10]);
@@ -331,17 +396,23 @@ fn read_request(stream: &mut TcpStream, header_only: bool) -> Result<Option<Arri
 }
 
 /// Play one reply. `false` means the connection is finished.
-fn play(stream: &mut TcpStream, steps: &[Step], transcript: &mut Transcript) -> bool {
-    play_streamed(stream, steps, transcript, None)
+fn play(stream: &mut TcpStream, steps: &[Step], transcript: &mut Transcript, version: u8) -> bool {
+    play_streamed(stream, steps, transcript, None, version)
 }
 
 /// [`play`], with `unread` bytes of the request's payload still on the socket for a
 /// [`Step::ReadPayload`] to take.
-fn play_streamed(stream: &mut TcpStream, steps: &[Step], transcript: &mut Transcript, mut unread: Option<u32>) -> bool {
+fn play_streamed(
+    stream: &mut TcpStream,
+    steps: &[Step],
+    transcript: &mut Transcript,
+    mut unread: Option<u32>,
+    version: u8,
+) -> bool {
     for step in steps {
         let bytes = match step {
-            Step::Log(text) => frame(Status::Log.wire_byte(), text.as_bytes()),
-            Step::Debug(text) => frame(Status::Debug.wire_byte(), text.as_bytes()),
+            Step::Log(text) => frame(version, Status::Log.wire_byte(), text.as_bytes()),
+            Step::Debug(text) => frame(version, Status::Debug.wire_byte(), text.as_bytes()),
             Step::Progress {
                 percent,
                 stage,
@@ -353,16 +424,16 @@ fn play_streamed(stream: &mut TcpStream, steps: &[Step], transcript: &mut Transc
                     message: message.clone(),
                 };
                 match body.encode() {
-                    Ok(encoded) => frame(Status::Progress.wire_byte(), &encoded),
+                    Ok(encoded) => frame(version, Status::Progress.wire_byte(), &encoded),
                     Err(source) => {
                         transcript.trouble.push(format!("encoding a progress body: {source}"));
                         return false;
                     }
                 }
             }
-            Step::Ok(payload) => frame(Status::Ok.wire_byte(), payload),
-            Step::Fail(message) => frame(Status::Error.wire_byte(), message.as_bytes()),
-            Step::Header { status, len } => header_bytes(*status, *len).to_vec(),
+            Step::Ok(payload) => frame(version, Status::Ok.wire_byte(), payload),
+            Step::Fail(message) => frame(version, Status::Error.wire_byte(), message.as_bytes()),
+            Step::Header { status, len } => header_bytes(version, *status, *len).to_vec(),
             Step::Raw(bytes) => bytes.clone(),
             Step::Pause(how_long) => {
                 std::thread::sleep(*how_long);
@@ -406,20 +477,20 @@ fn play_streamed(stream: &mut TcpStream, steps: &[Step], transcript: &mut Transc
 }
 
 /// A response header plus its payload.
-fn frame(status: u8, payload: &[u8]) -> Vec<u8> {
+fn frame(version: u8, status: u8, payload: &[u8]) -> Vec<u8> {
     // A test double never sends more than a few hundred kilobytes, and a saturating
     // conversion keeps the fake free of the `unwrap` the workspace denies.
     let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
-    let mut out = header_bytes(status, len).to_vec();
+    let mut out = header_bytes(version, status, len).to_vec();
     out.extend_from_slice(payload);
     out
 }
 
 /// `[magic][version][status][len]`, built by hand so a test can spoil any field.
-fn header_bytes(status: u8, len: u32) -> [u8; HEADER_LEN] {
+fn header_bytes(version: u8, status: u8, len: u32) -> [u8; HEADER_LEN] {
     let mut out = [0_u8; HEADER_LEN];
     out[0..4].copy_from_slice(&tdfu_proto::MAGIC.to_be_bytes());
-    out[4] = tdfu_proto::VERSION;
+    out[4] = version;
     out[5] = status;
     out[6..10].copy_from_slice(&len.to_be_bytes());
     out
