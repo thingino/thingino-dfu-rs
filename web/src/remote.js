@@ -11,7 +11,17 @@
  */
 
 const MAGIC = 0x54444655; // "TDFU"
-const VERSION = 2;
+/* The protocol this page speaks, and the one it falls back to for a daemon that
+ * answers a version 2 frame in version 1 (the ESP32 backpacks in the field, and
+ * dfu-remote before version 2). The frames differ only in this byte; version 1
+ * caps a WRITE at MAX_PAYLOAD and has no erase-first or port listing, none of which
+ * this page uses. Mirrors crates/tdfu-proto/src/lib.rs: VERSION, LEGACY_VERSION. */
+export const VERSION = 2;
+export const LEGACY_VERSION = 1;
+
+/* What each daemon has been found to speak, by normalised URL, so a page asks
+ * once per daemon however many RemoteClients it makes. */
+const knownVersions = new Map();
 export const DEFAULT_PORT = 5050;
 
 const CMD_DISCOVER = 0x01;
@@ -123,11 +133,14 @@ export class RemoteClient {
         // request that did not ask.
         this.debug = false;
         this.connected = false;
+        // The protocol on the wire: 2 until the daemon answers in 1.
+        this.version = VERSION;
     }
 
     async connect(url, token) {
         this.url = normalizeUrl(url);
         this.token = token || '';
+        this.version = knownVersions.get(this.url) || VERSION;
         this.connected = true; // fetch() is stateless; the first command validates connectivity.
         return true;
     }
@@ -141,10 +154,16 @@ export class RemoteClient {
     async _command(command, payload, quiet) {
         const cmd = command;
         const pl = payload || new Uint8Array(0);
+        if (this.version === LEGACY_VERSION && pl.length > MAX_PAYLOAD) {
+            /* Refused here, before anything is sent: a protocol 1 daemon cannot
+             * take it and would not have said so until after any erase. */
+            throw new Error('this request is ' + pl.length + ' bytes and the daemon speaks protocol 1, ' +
+                            'whose cap is ' + MAX_PAYLOAD + ' bytes; update the daemon');
+        }
         const frame = new Uint8Array(10 + pl.length);
         const dv = new DataView(frame.buffer);
         dv.setUint32(0, MAGIC);
-        frame[4] = VERSION;
+        frame[4] = this.version;
         frame[5] = cmd;
         dv.setUint32(6, pl.length);
         frame.set(pl, 10);
@@ -196,10 +215,25 @@ export class RemoteClient {
             return out;
         };
 
+        let first = true;
         for (;;) {
             const hdr = await readExact(10);
             const hv = new DataView(hdr.buffer, hdr.byteOffset, 10);
             if (hv.getUint32(0) !== MAGIC) throw new Error('bad response magic');
+            if (hdr[4] !== this.version) {
+                try { reader.cancel(); } catch (e) { /* ignore */ }
+                if (first && this.version === VERSION && hdr[4] === LEGACY_VERSION) {
+                    /* An older daemon refuses the frame (it ends the exchange before
+                     * touching a device) and says so in its own version. Speak that
+                     * one from here on, for this daemon, and ask again. */
+                    this.version = LEGACY_VERSION;
+                    knownVersions.set(this.url, LEGACY_VERSION);
+                    return this._command(command, payload, quiet);
+                }
+                throw new Error('the daemon speaks protocol version ' + hdr[4] + '; this page speaks ' +
+                                this.version + '. The two are not interchangeable: update whichever is older');
+            }
+            first = false;
             const status = hdr[5];
             const plen = hv.getUint32(6);
             /* Checked before a byte of it is read: readExact() pumps the socket

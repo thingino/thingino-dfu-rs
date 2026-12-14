@@ -1288,6 +1288,13 @@ async function doRemoteConnect() {
         return;
     }
     remoteDevices = devs;
+    if (client.version === 1) {
+        /* The daemon is older than this page. Everything the page does works on it
+         * (list, bootstrap, read, write), but it cannot check an image before it
+         * writes, and its write is capped at 64 MiB. Said once, up front. */
+        log('The daemon speaks protocol 1 (an older dfu-remote or a backpack\'s firmware): it cannot ' +
+            'check an image before writing it, and takes at most 64 MiB per write. Update it for the checks.', 'warn');
+    }
     if (!devs.length) {
         log('No Ingenic devices found on the daemon.', 'warn');
         showDeviceInfo('—', 'no device', 0, 0);

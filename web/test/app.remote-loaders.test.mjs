@@ -37,7 +37,7 @@ function frame(status, body) {
     const out = new Uint8Array(10 + payload.length);
     const dv = new DataView(out.buffer);
     dv.setUint32(0, MAGIC);
-    out[4] = 1;
+    out[4] = 2;
     out[5] = status;
     dv.setUint32(6, payload.length);
     out.set(payload, 10);
