@@ -1,0 +1,14 @@
+Device: a108:c309 "USB Boot Device"
+magic:  "T31V"
+source: thingino-dfu --diag on a Wyze Cam Pan v4 (T32NQ), 2026-12-16
+
+[1] registers via kseg1 (0xB3......), the address form --diag uses:
+  soc_id       @0xB300002C = 0x10032004
+  subsoctype1  @0xB3540238 = 0xAAAA2222
+  subsoctype2  @0xB3540250 = 0x6D440121
+
+  cpu_id=0x0032  sub1=0xAAAA  sub2=0x6D44
+  => T32NQ   (loader dir: t32nq)
+
+  window[+0x38] = 0xAAAA2222  == subsoctype1 (match)
+  window[+0x50] = 0x6D440121  == subsoctype2 (match)

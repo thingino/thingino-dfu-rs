@@ -1,6 +1,6 @@
 //! The decode table's proof.
 //!
-//! Three kinds of test live here, in this order: the thirteen device captures decoded
+//! Three kinds of test live here, in this order: the fourteen device captures decoded
 //! verbatim; the rules that are decisions rather than data (D4's T4x auto-pick, T33's
 //! never-`Ambiguous`, the fallback that never borrows a chip's name); and the
 //! whole-table sweeps that make "table-driven" a fact — every grade of every family,
@@ -35,7 +35,7 @@ pub(super) fn names(detection: &Detection) -> Vec<&'static str> {
 }
 
 // ---------------------------------------------------------------------------
-// The thirteen device captures, byte for byte
+// The fourteen device captures, byte for byte
 // ---------------------------------------------------------------------------
 
 /// `(file, soc_id, subsoctype1, subsoctype2, chip, loader)` — transcribed from
@@ -61,6 +61,14 @@ const BENCH: &[(&str, u32, u32, u32, &str, Variant)] = &[
     // register reads the bench sweep used.
     ("result-t31zx.txt", 0x1003_1003, 0x6666_1111, 0, "T31ZX", Variant::T31x),
     ("result-t32lq.txt", 0x1003_2004, 0x9999_1111, 0, "T32LQ", Variant::T32lq),
+    (
+        "result-t32nq.txt",
+        0x1003_2004,
+        0xAAAA_2222,
+        0x6D44_0121,
+        "T32NQ",
+        Variant::T32nq,
+    ),
     ("result-t40nn.txt", 0x1004_0003, 0, 0x8888_1111, "T40NN", Variant::T40n),
     ("result-t40xp.txt", 0x1004_0003, 0, 0x7777_2222, "T40XP", Variant::T40xp),
     ("result-t41lq.txt", 0x1004_0003, 0, 0x9999_1111, "T41LQ", Variant::T41lq),
@@ -69,7 +77,7 @@ const BENCH: &[(&str, u32, u32, u32, &str, Variant)] = &[
 
 /// Every device a capture has ever identified, decoded from its own capture.
 ///
-/// Thirteen devices across every mask-ROM generation and every family with a loader, and
+/// Fourteen devices across every mask-ROM generation and every family with a loader, and
 /// every one of them read with **nothing uploaded and nothing executed**.
 /// The T10L row is in here too: it decodes like any other SoC, with no
 /// special case and no stub.
@@ -153,7 +161,7 @@ fn parse_capture(text: &str) -> Option<Capture> {
     })
 }
 
-/// **The pin `BENCH` was missing.** The thirteen rows are parsed out of the captures they
+/// **The pin `BENCH` was missing.** The fourteen rows are parsed out of the captures they
 /// claim to come from, not transcribed and hoped for.
 ///
 /// `Evidence::Bench` is the strongest thing this table can say about a row — it is what
@@ -194,7 +202,7 @@ fn det_bench_rows_are_parsed_out_of_their_captures() -> Result<(), std::io::Erro
         }
     }
 
-    // ---- the floor: thirteen devices, and no capture left out of the table ----
+    // ---- the floor: fourteen devices, and no capture left out of the table ----
     let mut on_disk: Vec<String> = std::fs::read_dir(&dir)?
         .filter_map(|entry| {
             let path = entry.ok()?.path();
@@ -206,7 +214,7 @@ fn det_bench_rows_are_parsed_out_of_their_captures() -> Result<(), std::io::Erro
         .collect();
     on_disk.sort();
     assert!(
-        on_disk.len() >= 13,
+        on_disk.len() >= 14,
         "the 2026-08-22 sweep covered twelve devices; {} capture files are on disk",
         on_disk.len()
     );

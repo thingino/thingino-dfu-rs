@@ -392,7 +392,8 @@ static FAMILY_TABLES: &[FamilyTable] = &[
             // reads "T31V" — the ambiguity the C's stub was added to resolve, and why
             // the family comes from `soc_id` and never from the magic.
             Row::new(0x9999, "T32LQ", Variant::T32lq, Some(DDR2), Bench), // soc:151, `protocol.c:706`
-            Row::new(0xAAAA, "T32NQ", Variant::T32nq, Some(DDR3), Vendor), // soc:152, `protocol.c:708`
+            // Diag 2026-12-16 on a Wyze Cam Pan v4: soc_id 0x10032004, sub1 0xAAAA2222.
+            Row::new(0xAAAA, "T32NQ", Variant::T32nq, Some(DDR3), Bench), // soc:152, `protocol.c:708`
         ],
         fallback_chip: "T32",
         // The conservative @350 DDR3 profile underclocks nq/vn/vx/xq (`dfu.c:1105-1106`).
