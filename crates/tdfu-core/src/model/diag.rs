@@ -478,8 +478,10 @@ impl Diag {
                 writeln!(f, "  {label:<SUB_LABEL$}{candidate}")?;
             }
         }
-        if let Some(caveat) = self.detection.caveat() {
-            writeln!(f, "  {:<SUB_LABEL$}{caveat}", "Note:")?;
+        // `warning`, not `caveat`: the documented-but-unseen provenance sentence is a debug
+        // line beside a working detection in every frontend (decided 2026-09-03).
+        if let Some(warning) = self.detection.warning() {
+            writeln!(f, "  {:<SUB_LABEL$}{warning}", "Note:")?;
         }
         Ok(())
     }
