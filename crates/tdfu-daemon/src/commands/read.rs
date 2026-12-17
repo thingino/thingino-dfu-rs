@@ -4,7 +4,9 @@
 //! client omits the alt entirely (`web/src/remote.js:228`) and the CLI sends `vlen = 0`
 //! and an alt. `dfu-remote/main.c:625` is the `if (p < end)` that makes it optional.
 //! There is no offset and no length field: the daemon always uploads the whole alt
-//! (`main.c:662` passes size 0, and a short block ends the read).
+//! (`main.c:662` passes size 0, and a short block ends the read). `CMD_READ_RANGE`
+//! (13) is the same read with the alt, an offset and a length in the request, so a
+//! bounded read stages only the bytes asked for.
 //!
 //! OK payload is `[data][crc32 u32 BE]`, assembled big-endian by hand at
 //! `main.c:712-724`. It is the one reply allowed to exceed the 64 MiB cap: a NAND
@@ -32,12 +34,12 @@ use std::io::{Read, Write};
 use tdfu_core::clock::Sleeper;
 use tdfu_core::model::AltSel;
 use tdfu_core::progress::Progress;
-use tdfu_core::stream::AsyncSink;
+use tdfu_core::stream::{AsyncSink, SyncSink};
 use tdfu_core::{Error, ops};
 use tdfu_proto::{Command, Crc32, Status};
 use tdfu_usb::{LocalUsbBackend, LocalUsbTransport};
 
-use super::device::{Target, await_gadget};
+use super::device::{Target, WaitFailure, await_gadget};
 use super::report::{Io, Outbox, Queue, pump, pump_with};
 use super::staging::Staged;
 use super::state::{Activity, DaemonState, ReadStaging};
@@ -81,7 +83,54 @@ where
     B: LocalUsbBackend,
     C: Sleeper,
 {
-    handle_within(conn, state, index, variant, alt, CEILING).await
+    handle_within(conn, state, index, variant, alt, Range::WHOLE, CEILING).await
+}
+
+/// `CMD_READ_RANGE 0x0D`: the same reply for `length` bytes of the alt from `offset`
+/// (`length` 0: to the end). The alt is named, never defaulted.
+///
+/// # Errors
+/// [`DaemonError`] only if the connection failed.
+pub async fn handle_range<W, B, C>(
+    conn: &mut W,
+    state: &mut DaemonState<B, C>,
+    index: u8,
+    variant: &[u8],
+    alt: &[u8],
+    range: Range,
+) -> Result<Reply, DaemonError>
+where
+    W: Wire,
+    B: LocalUsbBackend,
+    C: Sleeper,
+{
+    handle_within(conn, state, index, variant, Some(alt), range, CEILING).await
+}
+
+/// Which bytes of the alt a read answers with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Range {
+    /// First byte.
+    pub offset: u64,
+    /// How many bytes, `None` for all the rest.
+    pub limit: Option<u64>,
+}
+
+impl Range {
+    /// The whole alt, which is what `CMD_READ` answers with.
+    pub const WHOLE: Self = Self {
+        offset: 0,
+        limit: None,
+    };
+
+    /// The wire form, where a length of 0 means "to the end".
+    #[must_use]
+    pub const fn from_wire(offset: u64, length: u64) -> Self {
+        Self {
+            offset,
+            limit: if length == 0 { None } else { Some(length) },
+        }
+    }
 }
 
 /// [`handle`], with the ceiling as a parameter so a test can reach it with a device a
@@ -92,6 +141,7 @@ async fn handle_within<W, B, C>(
     index: u8,
     variant: &[u8],
     alt: Option<&[u8]>,
+    range: Range,
     ceiling: u64,
 ) -> Result<Reply, DaemonError>
 where
@@ -139,19 +189,58 @@ where
         Err(failure) => return Ok(Reply::failed("read", &failure.into_error())),
     };
 
+    // After a fault that re-enumerates the gadget the read waits for it at the same
+    // port, as a command's own wait does, and carries on.
+    let mut reopen = async |progress: tdfu_core::progress::ProgressSink<'_>| {
+        await_gadget(&state.backend, &state.clock, state.window, &target, Some(&alt), progress)
+            .await
+            .map(|gadget| gadget.device)
+            .map_err(WaitFailure::into_error)
+    };
     match state.read_staging {
-        ReadStaging::TwoPass => twice(conn, &gadget.device, &state.clock, &alt, &queue, &mut sink, ceiling).await,
+        ReadStaging::TwoPass => {
+            twice(
+                conn,
+                &gadget.device,
+                &mut reopen,
+                &state.clock,
+                &alt,
+                range,
+                &queue,
+                &mut sink,
+                ceiling,
+            )
+            .await
+        }
         // `ReadStaging` is `#[non_exhaustive]`; the file is the default and the fallback.
-        _ => staged(conn, state, &gadget.device, &alt, &queue, &mut sink, ceiling).await,
+        _ => {
+            staged(
+                conn,
+                &state.staging_dir,
+                &gadget.device,
+                &mut reopen,
+                &state.clock,
+                &alt,
+                range,
+                &queue,
+                &mut sink,
+                ceiling,
+            )
+            .await
+        }
     }
 }
 
 /// Read the alt into a staging file, then send the file.
-async fn staged<W, B, C, T>(
+#[allow(clippy::too_many_arguments, reason = "one reply, every input of it")]
+async fn staged<W, C, T, R>(
     conn: &mut W,
-    state: &DaemonState<B, C>,
+    staging_dir: &std::path::Path,
     device: &T,
+    reopen: &mut R,
+    clock: &C,
     alt: &AltSel,
+    range: Range,
     queue: &Queue,
     sink: &mut dyn FnMut(Progress),
     ceiling: u64,
@@ -160,8 +249,9 @@ where
     W: Wire,
     C: Sleeper,
     T: LocalUsbTransport,
+    R: AsyncFnMut(tdfu_core::progress::ProgressSink<'_>) -> Result<T, Error>,
 {
-    let mut staged = match Staged::create(&state.staging_dir, "tdfu-read") {
+    let mut staged = match Staged::create(staging_dir, "tdfu-read") {
         Ok(staged) => staged,
         Err(error) => return Ok(Reply::failed("read", &Error::Io(error))),
     };
@@ -179,11 +269,20 @@ where
             conn,
             Command::Read,
             queue,
-            // The request has no length field, so the alt is read to its short block,
-            // and no limit is passed: a device that never sends one is stopped by the
-            // sink at [`CEILING`], which is what this reply can carry, rather than
-            // followed until the filesystem fills with the daemon wholly occupied by it.
-            ops::read(device, &state.clock, alt, None, &mut tee, sink),
+            // The range's own limit, if the request had one. A whole-alt read passes none:
+            // a device that never sends a short block is stopped by the sink at
+            // [`CEILING`], which is what this reply can carry, rather than followed
+            // until the filesystem fills with the daemon wholly occupied by it.
+            ops::read_range_to(
+                device,
+                reopen,
+                clock,
+                alt,
+                range.offset,
+                range.limit,
+                &mut SyncSink(&mut tee),
+                sink,
+            ),
         )
         .await?;
         (outcome, tee.capped(), tee.written())
@@ -239,11 +338,14 @@ where
 /// second read that differs is then a CRC mismatch at the client, which is the truth,
 /// rather than a checksum that vouches for whichever read happened last. The second
 /// pass sends no progress, being inside the reply.
-async fn twice<W, C, T>(
+#[allow(clippy::too_many_arguments, reason = "one reply, every input of it")]
+async fn twice<W, C, T, R>(
     conn: &mut W,
     device: &T,
+    reopen: &mut R,
     clock: &C,
     alt: &AltSel,
+    range: Range,
     queue: &Queue,
     sink: &mut dyn FnMut(Progress),
     ceiling: u64,
@@ -252,6 +354,7 @@ where
     W: Wire,
     C: Sleeper,
     T: LocalUsbTransport,
+    R: AsyncFnMut(tdfu_core::progress::ProgressSink<'_>) -> Result<T, Error>,
 {
     let mut crc = Crc32::new();
     let outcome = {
@@ -261,7 +364,16 @@ where
             conn,
             Command::Read,
             queue,
-            ops::read(device, clock, alt, None, &mut tee, sink),
+            ops::read_range_to(
+                device,
+                reopen,
+                clock,
+                alt,
+                range.offset,
+                range.limit,
+                &mut SyncSink(&mut tee),
+                sink,
+            ),
         )
         .await?;
         (outcome, tee.capped(), tee.written())
@@ -293,7 +405,16 @@ where
             Command::Read,
             &Queue::new(),
             io,
-            ops::read_to(device, clock, alt, Some(total), &mut out, &mut quiet),
+            ops::read_range_to(
+                device,
+                reopen,
+                clock,
+                alt,
+                range.offset,
+                Some(total),
+                &mut out,
+                &mut quiet,
+            ),
         )
         .await?;
         (second, out.crc.finalize())
@@ -540,6 +661,95 @@ mod tests {
         Ok(())
     }
 
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|at| u8::try_from(at % 251).unwrap_or(0)).collect()
+    }
+
+    /// `READ_RANGE`: only the range comes back, with the CRC of that range.
+    #[test]
+    fn read_range_answers_with_the_range_and_its_crc() -> TestResult {
+        let scratch = Scratch::new("read-range")?;
+        let image = pattern(64 * 1024);
+        let payload = Request::ReadRange {
+            index: 0,
+            variant: Vec::new(),
+            alt: b"flash".to_vec(),
+            offset: 5_000,
+            length: 3_000,
+        }
+        .encode()?;
+
+        let backend = FakeBackend::new(vec![FakeBackend::gadget_holding(&image)]);
+        let mut state = daemon(backend, scratch.root());
+        block_on(seen(&mut state))?;
+        let mut conn = LoopbackConn::raw();
+        block_on(dispatch(&mut conn, &mut state, Command::ReadRange, &payload))?;
+
+        let (status, body) = conn.response().ok_or("one response frame")?;
+        assert_eq!(status, Status::Ok, "{:?}", conn.error_text());
+        let (data, crc) = body.split_at(body.len() - 4);
+        assert_eq!(data, &image[5_000..8_000]);
+        assert_eq!(crc, crc32(&image[5_000..8_000]).to_be_bytes());
+        Ok(())
+    }
+
+    /// A length of 0 is "to the end".
+    #[test]
+    fn read_range_with_no_length_reads_to_the_end() -> TestResult {
+        let scratch = Scratch::new("read-range-end")?;
+        let image = pattern(20_000);
+        let payload = Request::ReadRange {
+            index: 0,
+            variant: Vec::new(),
+            alt: b"flash".to_vec(),
+            offset: 4_096,
+            length: 0,
+        }
+        .encode()?;
+
+        let backend = FakeBackend::new(vec![FakeBackend::gadget_holding(&image)]);
+        let mut state = daemon(backend, scratch.root());
+        block_on(seen(&mut state))?;
+        let mut conn = LoopbackConn::raw();
+        block_on(dispatch(&mut conn, &mut state, Command::ReadRange, &payload))?;
+
+        let (status, body) = conn.response().ok_or("one response frame")?;
+        assert_eq!(status, Status::Ok, "{:?}", conn.error_text());
+        assert_eq!(&body[..body.len() - 4], &image[4_096..]);
+        Ok(())
+    }
+
+    /// The gadget drops out mid-read, comes back on the same port, and the reply is the
+    /// whole image, once.
+    #[test]
+    fn a_read_survives_the_gadget_dropping_mid_read() -> TestResult {
+        use tdfu_usb::gadget::{Fault, When, request};
+
+        let scratch = Scratch::new("read-resume")?;
+        let image = pattern(30 * 4096 + 17);
+        let payload = Request::Read {
+            index: 0,
+            variant: Vec::new(),
+            alt: Some(b"flash".to_vec()),
+        }
+        .encode()?;
+
+        let backend = FakeBackend::new(vec![FakeBackend::gadget_holding(&image)]);
+        let gadget = backend.gadget_at(0).ok_or("a gadget behind row 0")?;
+        gadget.inject(When::ClassBlock(request::UPLOAD, 12), Fault::NoDevice);
+        let mut state = daemon(backend, scratch.root());
+        block_on(seen(&mut state))?;
+        let mut conn = LoopbackConn::raw();
+        block_on(dispatch(&mut conn, &mut state, Command::Read, &payload))?;
+
+        let (status, body) = conn.response().ok_or("one response frame")?;
+        assert_eq!(status, Status::Ok, "{:?}", conn.error_text());
+        let (data, crc) = body.split_at(body.len() - 4);
+        assert!(data == image.as_slice(), "no gap and no repeat");
+        assert_eq!(crc, crc32(&image).to_be_bytes());
+        Ok(())
+    }
+
     /// **The gate, with the shipped browser flasher's own bytes.**
     ///
     /// `readFirmware` sends `_variantPayload(idx, detectedVariantName)`
@@ -777,7 +987,7 @@ mod tests {
         let mut state = daemon(backend, scratch.root());
         block_on(seen(&mut state))?;
         let mut conn = LoopbackConn::raw();
-        let reply = block_on(super::handle_within(&mut conn, &mut state, 0, &[], None, 4096))?;
+        let reply = block_on(super::handle_within(&mut conn, &mut state, 0, &[], None, super::Range::WHOLE, 4096))?;
 
         let super::Reply::Error(message) = reply else {
             return Err("a read past the ceiling must be refused".into());
