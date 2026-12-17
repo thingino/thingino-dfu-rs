@@ -562,11 +562,11 @@ impl Client {
     /// CRC-32 computed on the way. That is the cap's client-half exemption, and it is
     /// why this and [`finish`](Client::finish) are two functions rather than a flag.
     ///
-    /// `limit` is `--size`. The wire has no length field on `CMD_READ`, so the daemon
-    /// sends the whole alt either way and the cap is applied here, to the file: the
-    /// remaining bytes are still received (the connection is a stream and the CRC covers
-    /// all of them) and simply not written. The caller says so before the transfer starts
-    /// rather than leaving the operator to wonder why the "sample" took twenty minutes.
+    /// `limit` is `--size`. `CMD_READ` has no length field, so a daemon asked that way
+    /// sends the whole alt and the cap is applied here, to the file: the remaining bytes
+    /// are still received (the connection is a stream and the CRC covers all of them)
+    /// and simply not written. The caller asks with `CMD_READ_RANGE` first, whose reply
+    /// is already only the range.
     ///
     /// Returns how many bytes reached `out`.
     ///

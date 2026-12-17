@@ -1229,13 +1229,13 @@ fn a_read_response_shorter_than_its_crc_is_refused() -> TestResult {
     Ok(())
 }
 
-/// `--size` caps the file, and says up front that the transfer itself cannot be capped:
-/// the read command's payload has no length field.
+/// `--size` rides to the daemon as a `READ_RANGE`, so the reply is the range and nothing
+/// is received past it.
 #[test]
-fn size_caps_the_file_and_says_why_it_cannot_cap_the_transfer() -> TestResult {
+fn size_asks_the_daemon_for_only_that_many_bytes() -> TestResult {
     let scratch = Scratch::new("remote-read-size")?;
     let dump = scratch.path("head.bin");
-    let data: Vec<u8> = (0..70_000_u32).map(|byte| byte.to_le_bytes()[0]).collect();
+    let data: Vec<u8> = (0..4096_u32).map(|byte| byte.to_le_bytes()[0]).collect();
     let mut payload = data.clone();
     payload.extend_from_slice(&tdfu_proto::crc32(&data).to_be_bytes());
 
@@ -1248,15 +1248,43 @@ fn size_caps_the_file_and_says_why_it_cannot_cap_the_transfer() -> TestResult {
     )?;
     let plan = plan_for(daemon.port(), &["-r", &dump.display().to_string(), "--size", "4096"])?;
     let outcome = drive(&plan);
+    let transcript = daemon.transcript()?;
+
+    assert!(outcome.result.is_ok(), "{:?}", outcome.refusal());
+    assert_eq!(std::fs::read(&dump)?, data, "exactly --size bytes");
+    assert!(!outcome.err.contains("client-side cap"), "{}", outcome.err);
+    assert!(outcome.err.contains("Saved 4096 bytes to"), "{}", outcome.err);
+    let (command, payload) = transcript.requests.get(1).ok_or("the read never reached the wire")?;
+    assert_eq!(*command, Command::ReadRange.wire_byte());
+    assert_eq!(&payload[payload.len() - 16..], [&0_u64.to_be_bytes()[..], &4096_u64.to_be_bytes()[..]].concat());
+    Ok(())
+}
+
+/// A daemon that predates `READ_RANGE` refuses it and is asked for the whole alt, the
+/// cap applied to the file as it always was.
+#[test]
+fn size_falls_back_to_a_whole_read_on_an_old_daemon() -> TestResult {
+    let scratch = Scratch::new("remote-read-size-old")?;
+    let dump = scratch.path("head.bin");
+    let data: Vec<u8> = (0..70_000_u32).map(|byte| byte.to_le_bytes()[0]).collect();
+    let mut payload = data.clone();
+    payload.extend_from_slice(&tdfu_proto::crc32(&data).to_be_bytes());
+
+    let daemon = FakeDaemon::start(
+        false,
+        vec![
+            vec![Step::Ok(discovered(2, WireVariant::UNKNOWN))],
+            vec![Step::Fail("unknown command".to_owned())],
+            vec![Step::Ok(payload)],
+        ],
+    )?;
+    let plan = plan_for(daemon.port(), &["-r", &dump.display().to_string(), "--size", "4096"])?;
+    let outcome = drive(&plan);
     daemon.transcript()?;
 
     assert!(outcome.result.is_ok(), "{:?}", outcome.refusal());
     assert_eq!(std::fs::read(&dump)?, data[..4096], "exactly --size bytes");
-    assert!(
-        outcome.err.contains("--size 4096 is a client-side cap here"),
-        "{}",
-        outcome.err
-    );
+    assert!(outcome.err.contains("predates READ_RANGE"), "{}", outcome.err);
     assert!(outcome.err.contains("Saved 4096 bytes to"), "{}", outcome.err);
     Ok(())
 }

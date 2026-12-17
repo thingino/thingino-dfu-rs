@@ -28,6 +28,7 @@ use std::io::Write;
 
 use tdfu_core::clock::Sleeper;
 use tdfu_core::model::{AltSel, Detection, Stage, Variant};
+use tdfu_core::progress::ProgressSink;
 use tdfu_core::{Error, Progress, ops};
 use tdfu_usb::LocalUsbBackend;
 
@@ -749,7 +750,33 @@ where
         let out = self.loaded.read.as_mut().ok_or_else(|| missing_preflight("-r"))?;
         let bar = &mut self.bar;
         let mut sink = |progress: Progress| bar.render(&progress, err);
-        let _total = ops::read(device, clock, &alt, limit, out, &mut sink).await?;
+        // After a link drop that re-enumerates the gadget, the read waits for it on the
+        // same bus and port and resumes; see `ops::read_range_to`.
+        let backend = self.backend;
+        let (bus, port_path) = self
+            .gadget
+            .as_ref()
+            .map(|gadget| (gadget.descriptors.bus, gadget.descriptors.port_path.clone()))
+            .unwrap_or_default();
+        let mut reopen = async |progress: ProgressSink<'_>| {
+            let mut narrate = |line: &str| {
+                progress(Progress::Note(line.to_owned()));
+                Ok(())
+            };
+            let found = wait::wait_for_gadget(backend, clock, bus, &port_path, &mut narrate).await?;
+            Ok(backend.open(&found.id).await?)
+        };
+        let _total = ops::read_range_to(
+            device,
+            &mut reopen,
+            clock,
+            &alt,
+            0,
+            limit,
+            &mut tdfu_core::stream::SyncSink(out),
+            &mut sink,
+        )
+        .await?;
         Ok(())
     }
 

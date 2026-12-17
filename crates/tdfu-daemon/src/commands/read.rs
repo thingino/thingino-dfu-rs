@@ -87,7 +87,7 @@ where
 }
 
 /// `CMD_READ_RANGE 0x0D`: the same reply for `length` bytes of the alt from `offset`
-/// (`length` 0: to the end). The alt is named, never defaulted.
+/// (`length` 0: to the end). An empty alt is the default one, as in `CMD_READ`.
 ///
 /// # Errors
 /// [`DaemonError`] only if the connection failed.

@@ -971,18 +971,6 @@ impl Session<'_> {
         let Some(path) = self.plan.images.read.clone() else {
             return Err(disagreement("-r reached the wire with no path behind it"));
         };
-        if let Some(limit) = limit {
-            // Said **before** the transfer, because the whole point of `--size` is to
-            // avoid a twenty-minute read and remotely it cannot: `CMD_READ`'s payload has
-            // no length field, so the daemon uploads the whole alt whatever this asks for.
-            self.say(
-                &format!(
-                    "--size {limit} is a client-side cap here: the wire's read has no length field, \
-                     so the daemon sends the whole alt and the first {limit} bytes are kept."
-                ),
-                err,
-            );
-        }
         self.say(
             &format!(
                 "Reading device {index}{} from {} into {}.",
@@ -992,37 +980,66 @@ impl Session<'_> {
             ),
             err,
         );
-        self.send(
-            &Request::Read {
-                index,
-                variant: Vec::new(),
-                // `None` is "no alt field at all", which the wire allows and which
-                // says exactly what `--alt` being absent means. The daemon then uses its
-                // own default, the first alt.
-                alt: match alt {
-                    AltSel::Default => None,
-                    other => Some(alt_bytes(other)),
-                },
+        // `None` is "no alt field at all", which the wire allows and which says exactly
+        // what `--alt` being absent means. The daemon then uses its own default, the
+        // first alt.
+        let whole = Request::Read {
+            index,
+            variant: Vec::new(),
+            alt: match alt {
+                AltSel::Default => None,
+                other => Some(alt_bytes(other)),
             },
-            doing::READ,
-        )?;
-
-        let Some(out) = self.loaded.read.as_mut() else {
-            return Err(disagreement("-r reached the wire with no open file behind it"));
         };
-        let written = self
-            .client
-            .read_to(doing::READ, out, &path, limit, &mut self.bar, err)?;
-        // **Not a duplicate of the daemon's own count.** The daemon's core emits
-        // `Read complete: N bytes` into the log stream and this client renders it
-        // verbatim, and a second line here is exactly the double-printing trap. What is
-        // added here is what only this side knows: where the bytes landed, and that the
-        // CRC-32 the daemon sent matched them.
-        self.say(
-            &format!("Saved {written} bytes to {} (CRC-32 checked).", path.display()),
-            err,
-        );
-        Ok(())
+        // `--size` goes to the daemon, so it reads only that much. A daemon that
+        // predates READ_RANGE refuses it as an unknown command and is asked for the whole
+        // alt, with the cap applied here.
+        let ranged = limit.map(|length| Request::ReadRange {
+            index,
+            variant: Vec::new(),
+            alt: alt_bytes(alt),
+            offset: 0,
+            length,
+        });
+        let mut request = ranged.clone().unwrap_or_else(|| whole.clone());
+        loop {
+            self.send(&request, doing::READ)?;
+            let Some(out) = self.loaded.read.as_mut() else {
+                return Err(disagreement("-r reached the wire with no open file behind it"));
+            };
+            match self
+                .client
+                .read_to(doing::READ, out, &path, limit, &mut self.bar, err)
+            {
+                Err(RemoteError::Refused(message))
+                    if ranged.is_some() && request != whole && message.ends_with(": unknown command") =>
+                {
+                    self.say(
+                        &format!(
+                            "note: the daemon at {} predates READ_RANGE: it reads the whole alt and the first {}                              bytes are kept. Update the daemon for a bounded read.",
+                            self.at,
+                            limit.unwrap_or_default()
+                        ),
+                        err,
+                    );
+                    request = whole.clone();
+                }
+                answered => {
+                    let written = answered?;
+                    // **Not a duplicate of the daemon's own count.** The daemon's core
+                    // emits `Read complete: N bytes` into the log stream and this client
+                    // renders it verbatim, and a second line here is exactly the
+                    // double-printing trap. What is added here is what only this side
+                    // knows: where the bytes landed, and that the CRC-32 the daemon sent
+                    // matched them.
+                    self.say(
+                        &format!("Saved {written} bytes to {} (CRC-32 checked).", path.display()),
+                        err,
+                    );
+                    return Ok(());
+                }
+            }
+        }
     }
 
     /// `--reboot`: its own command, and last.
