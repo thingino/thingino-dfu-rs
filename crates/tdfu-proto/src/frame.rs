@@ -49,11 +49,16 @@ pub enum Command {
     /// Read the bootrom's 32 KiB mask ROM from the device at the index. The OK payload
     /// is the raw ROM bytes. A daemon that predates it answers "unknown command".
     DumpRom = 12,
+    /// [`Command::Read`] of a byte range: the alt's `offset` and `length` ride in the
+    /// request, so the daemon reads only what was asked and the reply is that range and
+    /// its CRC. A daemon that predates it answers "unknown command" and a client falls
+    /// back to `READ`.
+    ReadRange = 13,
 }
 
 impl Command {
     /// Every command, for exhaustive tests.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Discover,
         Self::Bootstrap,
         Self::Write,
@@ -66,6 +71,7 @@ impl Command {
         Self::Info,
         Self::DiscoverPorts,
         Self::DumpRom,
+        Self::ReadRange,
     ];
 
     /// The wire byte.
@@ -93,6 +99,7 @@ impl Command {
             10 => Self::Info,
             11 => Self::DiscoverPorts,
             12 => Self::DumpRom,
+            13 => Self::ReadRange,
             _ => return Err(ProtoError::UnknownCommand),
         })
     }
@@ -584,7 +591,12 @@ mod tests {
             Command::DumpRom,
             "12 reads the bootrom's mask ROM"
         );
-        assert!(Command::from_wire_byte(13).is_err(), "13 is not a command yet");
+        assert_eq!(
+            Command::from_wire_byte(13)?,
+            Command::ReadRange,
+            "13 reads a byte range of an alt"
+        );
+        assert!(Command::from_wire_byte(14).is_err(), "14 is not a command yet");
         Ok(())
     }
 

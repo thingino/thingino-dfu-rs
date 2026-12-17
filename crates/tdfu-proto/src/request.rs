@@ -70,6 +70,19 @@ pub enum Request {
         /// The alt name, or `None` for the default.
         alt: Option<Vec<u8>>,
     },
+    /// Read `length` bytes of `alt` from `offset`; a `length` of 0 means to the end.
+    ReadRange {
+        /// Device index.
+        index: u8,
+        /// The variant name, or empty to auto-detect.
+        variant: Vec<u8>,
+        /// The alt name.
+        alt: Vec<u8>,
+        /// First byte wanted.
+        offset: u64,
+        /// How many bytes, or 0 for everything from `offset`.
+        length: u64,
+    },
     /// No payload.
     Status,
     /// No payload.
@@ -103,6 +116,7 @@ impl Request {
             Self::Bootstrap { .. } => Command::Bootstrap,
             Self::Write { .. } => Command::Write,
             Self::Read { .. } => Command::Read,
+            Self::ReadRange { .. } => Command::ReadRange,
             Self::Status => Command::Status,
             Self::Cancel => Command::Cancel,
             Self::Diag { .. } => Command::Diag,
@@ -162,6 +176,19 @@ impl Request {
                 if let Some(alt) = alt {
                     push_u8_prefixed(&mut out, "alt", alt)?;
                 }
+            }
+            Self::ReadRange {
+                index,
+                variant,
+                alt,
+                offset,
+                length,
+            } => {
+                out.push(*index);
+                push_u8_prefixed(&mut out, "variant", variant)?;
+                push_u8_prefixed(&mut out, "alt", alt)?;
+                out.extend_from_slice(&offset.to_be_bytes());
+                out.extend_from_slice(&length.to_be_bytes());
             }
             Self::Diag { index } | Self::DumpRom { index } | Self::Reboot { index } => out.push(*index),
         }
@@ -238,6 +265,19 @@ impl Request {
                     Some(reader.length_prefixed("bad alt length")?)
                 };
                 Self::Read { index, variant, alt }
+            }
+            Command::ReadRange => {
+                let (index, variant) = reader.index_and_variant()?;
+                let alt = reader.length_prefixed("bad alt length")?;
+                let offset = reader.be64("missing read offset")?;
+                let length = reader.be64("missing read length")?;
+                Self::ReadRange {
+                    index,
+                    variant,
+                    alt,
+                    offset,
+                    length,
+                }
             }
             Command::Diag => Self::Diag {
                 index: reader.optional_index(),
@@ -390,6 +430,17 @@ impl<'a> Reader<'a> {
         let mut word = [0_u8; 4];
         word.copy_from_slice(head);
         Ok(u32::from_be_bytes(word))
+    }
+
+    fn be64(&mut self, message: &'static str) -> Result<u64, ProtoError> {
+        if self.bytes.len() < 8 {
+            return Err(ProtoError::Malformed(message));
+        }
+        let (head, rest) = self.bytes.split_at(8);
+        self.bytes = rest;
+        let mut word = [0_u8; 8];
+        word.copy_from_slice(head);
+        Ok(u64::from_be_bytes(word))
     }
 
     /// `[len u8][bytes]`, the shape every string field on this wire has.
@@ -634,11 +685,34 @@ mod port_entry_tests {
     fn dump_rom_is_byte_12_with_an_optional_index() -> Result<(), ProtoError> {
         assert_eq!(Command::DumpRom.wire_byte(), 12);
         assert_eq!(Command::from_wire_byte(12)?, Command::DumpRom);
-        assert_eq!(Command::from_wire_byte(13), Err(ProtoError::UnknownCommand));
+        assert_eq!(Command::from_wire_byte(14), Err(ProtoError::UnknownCommand));
         assert_eq!(Request::DumpRom { index: 3 }.encode()?, vec![3]);
         assert_eq!(Request::decode(Command::DumpRom, &[])?, Request::DumpRom { index: 0 });
         assert_eq!(Request::decode(Command::DumpRom, &[3])?, Request::DumpRom { index: 3 });
         assert!(Request::decode(Command::DumpRom, &[3, 4]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn read_range_round_trips_and_is_command_13() -> Result<(), ProtoError> {
+        let request = Request::ReadRange {
+            index: 2,
+            variant: Vec::new(),
+            alt: b"flash".to_vec(),
+            offset: 0x0123_4567_89AB,
+            length: 4096,
+        };
+        let payload = request.encode()?;
+        assert_eq!(Command::ReadRange.wire_byte(), 13);
+        assert_eq!(Command::from_wire_byte(13)?, Command::ReadRange);
+        assert_eq!(Request::decode(Command::ReadRange, &payload)?, request);
+        assert_eq!(payload.len(), 1 + 1 + 1 + 5 + 8 + 8);
+        let mut short = payload.clone();
+        short.pop();
+        assert!(Request::decode(Command::ReadRange, &short).is_err());
+        let mut long = payload;
+        long.push(0);
+        assert!(Request::decode(Command::ReadRange, &long).is_err());
         Ok(())
     }
 }
