@@ -23,7 +23,7 @@ use crate::{Pipe, UsbError, UsbErrorKind};
 /// rather than approximate: this backend is the only thing that ever cancels a transfer
 /// (it cancels on its own deadline, see [`transport`](super::transport)), and on Linux
 /// an `ETIMEDOUT` URB surfaces as `Cancelled` as well. There is no third producer.
-const EHOSTUNREACH: i32 = 113;
+const EHOSTUNREACH: u32 = 113;
 
 pub(crate) fn transfer_kind(error: TransferError) -> UsbErrorKind {
     match error {
