@@ -29,7 +29,11 @@ pub(crate) fn transfer_kind(error: TransferError) -> UsbErrorKind {
     match error {
         TransferError::Cancelled => UsbErrorKind::Timeout,
         TransferError::Stall => UsbErrorKind::Stall,
-        TransferError::Disconnected => UsbErrorKind::NoDevice,
+        // `EHOSTUNREACH`: what usbfs answers for a device that is still enumerated but
+        // has been deauthorized (`authorized` = 0) or whose port was taken away. To the
+        // transfer it is a device that left, not an unmapped mystery; seen on a bench
+        // Pi mid-read, where it ended a 4-minute read as non-recoverable.
+        TransferError::Disconnected | TransferError::Unknown(EHOSTUNREACH) => UsbErrorKind::NoDevice,
         // `nusb` cannot tell a babble/overflow from any other hardware fault - Linux
         // reports `EOVERFLOW` as `Fault` too. `UsbErrorKind::Overflow` therefore stays
         // for the backends that can tell (WebUSB reports "babble") and is never
@@ -41,11 +45,6 @@ pub(crate) fn transfer_kind(error: TransferError) -> UsbErrorKind {
         TransferError::InvalidArgument => UsbErrorKind::Backend(
             "nusb refused the transfer: invalid argument, or the shape is unsupported by this OS".to_owned(),
         ),
-        // `EHOSTUNREACH`: what usbfs answers for a device that is still enumerated but
-        // has been deauthorized (`authorized` = 0) or whose port was taken away. To the
-        // transfer it is a device that left, not an unmapped mystery; seen on a bench
-        // Pi mid-read, where it ended a 4-minute read as non-recoverable.
-        TransferError::Unknown(EHOSTUNREACH) => UsbErrorKind::NoDevice,
         TransferError::Unknown(code) => UsbErrorKind::Backend(format!("unmapped OS transfer error {code}")),
     }
 }

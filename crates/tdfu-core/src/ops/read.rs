@@ -165,6 +165,7 @@ where
     D: core::borrow::Borrow<T>,
 {
     let mut output = Output::new(sink, limit, offset);
+    let resumable = max_resumes > 0;
     let mut reopened: Option<D> = None;
     let mut resumes = 0_usize;
     let mut stalled = 0_usize;
@@ -187,7 +188,10 @@ where
                 clock,
                 &mut *progress,
                 async |_attempt, progress| match one_attempt(current, alt, &mut output, progress).await {
-                    Err(error) if !output.touched() => Err(error),
+                    // A read that resumes restarts at block 0 and drops what it already
+                    // delivered, so a bus reset and a second try cannot duplicate output:
+                    // the first claim after a link drop often needs one.
+                    Err(error) if resumable || !output.touched() => Err(error),
                     answered => Ok(answered),
                 },
             )
@@ -2222,7 +2226,7 @@ mod tests {
         let size = 30 * 4096 + 100;
         let device = gadget(size as u64);
         device.preload(0, pattern(size));
-        device.inject(When::ClassBlock(request::UPLOAD, 10), Fault::NoDevice);
+        device.inject_times(When::ClassBlock(request::UPLOAD, 10), Fault::NoDevice, 2);
         let clock = RecordingClock::new();
         let calls = core::cell::Cell::new(0);
         let mut out = Vec::new();
@@ -2260,7 +2264,7 @@ mod tests {
         let size = 40 * 4096;
         let device = gadget(size as u64);
         device.preload(0, pattern(size));
-        device.inject(When::ClassBlock(request::UPLOAD, 20), Fault::Stall);
+        device.inject_times(When::ClassBlock(request::UPLOAD, 20), Fault::Stall, 2);
         let clock = RecordingClock::new();
         let calls = core::cell::Cell::new(0);
         let mut out = Vec::new();
@@ -2348,7 +2352,7 @@ mod tests {
         let size = 30 * 4096;
         let device = gadget(size as u64);
         device.preload(0, pattern(size));
-        device.inject(When::ClassBlock(request::UPLOAD, 10), Fault::NoDevice);
+        device.inject_times(When::ClassBlock(request::UPLOAD, 10), Fault::NoDevice, 2);
         let clock = RecordingClock::new();
         let mut out = Vec::new();
         let mut said = Vec::new();
@@ -2370,5 +2374,43 @@ mod tests {
             "{outcome:?}"
         );
         assert!(notes(&said).iter().any(|line| line.contains("did not return")));
+    }
+
+    #[test]
+    fn the_first_claim_after_a_drop_gets_a_bus_reset_and_a_second_try() -> TestResult {
+        let size = 30 * 4096;
+        let device = gadget(size as u64);
+        device.preload(0, pattern(size));
+        device.inject_times(When::ClassBlock(request::UPLOAD, 10), Fault::NoDevice, 2);
+        let clock = RecordingClock::new();
+        let calls = core::cell::Cell::new(0);
+        let mut out = Vec::new();
+        let mut said = Vec::new();
+        // Armed by the reconnect, so it lands on the first claim of the resumed read.
+        let mut reopen = async |_progress: ProgressSink<'_>| {
+            calls.set(calls.get() + 1);
+            device.inject(When::SetAlt, Fault::Stall);
+            Ok(&device)
+        };
+
+        let total = block_on(read_range_to(
+            &device,
+            &mut reopen,
+            &clock,
+            &AltSel::Default,
+            0,
+            None,
+            &mut SyncSink(&mut out),
+            &mut record(&mut said),
+        ))?;
+
+        assert_eq!(total, size as u64);
+        assert!(out == pattern(size), "no gap and no repeat");
+        assert_eq!(calls.get(), 1);
+        assert!(
+            device.resets() >= 1,
+            "the claim that failed was answered with a bus reset"
+        );
+        Ok(())
     }
 }
