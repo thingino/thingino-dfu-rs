@@ -23,6 +23,8 @@ use crate::{Pipe, UsbError, UsbErrorKind};
 /// rather than approximate: this backend is the only thing that ever cancels a transfer
 /// (it cancels on its own deadline, see [`transport`](super::transport)), and on Linux
 /// an `ETIMEDOUT` URB surfaces as `Cancelled` as well. There is no third producer.
+const EHOSTUNREACH: i32 = 113;
+
 pub(crate) fn transfer_kind(error: TransferError) -> UsbErrorKind {
     match error {
         TransferError::Cancelled => UsbErrorKind::Timeout,
@@ -39,6 +41,11 @@ pub(crate) fn transfer_kind(error: TransferError) -> UsbErrorKind {
         TransferError::InvalidArgument => UsbErrorKind::Backend(
             "nusb refused the transfer: invalid argument, or the shape is unsupported by this OS".to_owned(),
         ),
+        // `EHOSTUNREACH`: what usbfs answers for a device that is still enumerated but
+        // has been deauthorized (`authorized` = 0) or whose port was taken away. To the
+        // transfer it is a device that left, not an unmapped mystery; seen on a bench
+        // Pi mid-read, where it ended a 4-minute read as non-recoverable.
+        TransferError::Unknown(EHOSTUNREACH) => UsbErrorKind::NoDevice,
         TransferError::Unknown(code) => UsbErrorKind::Backend(format!("unmapped OS transfer error {code}")),
     }
 }
@@ -103,6 +110,11 @@ mod tests {
     use crate::{Pipe, UsbError, UsbErrorKind};
     use nusb::ErrorKind as NusbErrorKind;
     use nusb::transfer::TransferError;
+
+    #[test]
+    fn a_deauthorized_device_is_gone_not_unmapped() {
+        assert_eq!(transfer_kind(TransferError::Unknown(113)), UsbErrorKind::NoDevice);
+    }
 
     #[test]
     fn cancelled_is_a_timeout_because_the_backend_is_the_only_canceller() {
