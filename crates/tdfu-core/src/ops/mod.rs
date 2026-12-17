@@ -49,7 +49,7 @@ pub use diag::diag;
 pub use dump_rom::{ROM_CHUNK, RomDigests, dump_rom, rom_digests};
 pub use erase::erase;
 pub use probe::{probe, probe_with_progress};
-pub use read::{read, read_to};
+pub use read::{MAX_RESUMES, read, read_range_to, read_to};
 pub use reboot::reboot;
 pub use verify::{matched_note, verify, verify_with};
 pub use write::{write, write_from};

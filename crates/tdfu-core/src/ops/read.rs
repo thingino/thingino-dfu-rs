@@ -86,26 +86,152 @@ pub async fn read_to<T: LocalUsbTransport, C: Sleeper, S: AsyncSink>(
     sink: &mut S,
     progress: ProgressSink<'_>,
 ) -> Result<u64> {
-    let mut output = Output::new(sink, limit);
+    read_inner(dev, &mut no_reconnect::<T>, 0, clock, alt, 0, limit, sink, progress).await
+}
 
-    // The recovery reset, gated on nothing having reached `out`. The gate is the
-    // inner `Result`: an `Err` is a failure the helper may answer with a bus reset and
-    // one more attempt, and an `Ok(Err(_))` is a failure that is already the answer.
-    // Expressing it this way keeps the reset in its one home instead of growing a
-    // second, subtly different copy here — the reset/re-open seam is a scheduled
-    // change to that home, and a copy would not receive it.
-    let attempted = host::reset_and_retry_once(
-        dev,
-        clock,
-        &mut *progress,
-        async |_attempt, progress| match one_attempt(dev, alt, &mut output, progress).await {
-            Err(error) if !output.touched() => Err(error),
-            answered => Ok(answered),
-        },
-    )
-    .await?;
+/// The `reopen` of a read that does not resume: never called, because it is given no
+/// resumes.
+async fn no_reconnect<'a, T: 'a>(_progress: ProgressSink<'_>) -> Result<&'a T> {
+    Err(Error::State("no way to reconnect to the device".to_owned()))
+}
 
-    let total = attempted?;
+/// How many times a read that has already moved bytes reconnects and resumes.
+pub const MAX_RESUMES: usize = 8;
+
+/// After this many reconnects in a row that got no further than the last failure, the
+/// read stops: the fault is not transient.
+const STALLED_RESUMES: usize = 2;
+
+/// [`read_to`] for the byte range `offset..offset + limit` of the alt (`limit` `None`:
+/// to the end), surviving a transient fault.
+///
+/// A control transfer that fails after the read has moved bytes (a link flap that
+/// re-enumerates the gadget, an EPROTO, a stall) no longer ends it. `reopen` waits for
+/// the gadget to come back, bounded by its own window, and returns a handle to it; the
+/// read starts over from block 0 on the new handle and **discards** the bytes it
+/// already delivered. A DFU upload cannot start part way: the loader's `f_dfu` sets the
+/// block sequence to 0 for the first `UPLOAD` of a transfer whatever `wValue` says, and
+/// `dfu_read` refuses any other number. So a resume costs the time of re-reading what
+/// was already read, and works with every loader in the field.
+///
+/// Bounded: [`MAX_RESUMES`] in all, and two in a row that fail before reaching the
+/// previous failure's position end the read with the last error. Every interruption and
+/// every resume is a [`Progress::Note`].
+///
+/// Only a failure of the device side is resumed. A sink that refuses a block ends the
+/// read, as in [`read_to`]. Nothing is reopened while no byte has arrived yet, so an
+/// absent device still fails at once.
+///
+/// # Errors
+/// As [`read_to`], plus whatever the last failed resume ended with.
+#[allow(clippy::too_many_arguments, reason = "one operation, every input of it")]
+pub async fn read_range_to<T, C, S, R, D>(
+    dev: &T,
+    reopen: &mut R,
+    clock: &C,
+    alt: &AltSel,
+    offset: u64,
+    limit: Option<u64>,
+    sink: &mut S,
+    progress: ProgressSink<'_>,
+) -> Result<u64>
+where
+    T: LocalUsbTransport,
+    C: Sleeper,
+    S: AsyncSink,
+    R: AsyncFnMut(ProgressSink<'_>) -> Result<D>,
+    D: core::borrow::Borrow<T>,
+{
+    read_inner(dev, reopen, MAX_RESUMES, clock, alt, offset, limit, sink, progress).await
+}
+
+#[allow(clippy::too_many_arguments, reason = "one operation, every input of it")]
+async fn read_inner<T, C, S, R, D>(
+    dev: &T,
+    reopen: &mut R,
+    max_resumes: usize,
+    clock: &C,
+    alt: &AltSel,
+    offset: u64,
+    limit: Option<u64>,
+    sink: &mut S,
+    progress: ProgressSink<'_>,
+) -> Result<u64>
+where
+    T: LocalUsbTransport,
+    C: Sleeper,
+    S: AsyncSink,
+    R: AsyncFnMut(ProgressSink<'_>) -> Result<D>,
+    D: core::borrow::Borrow<T>,
+{
+    let mut output = Output::new(sink, limit, offset);
+    let mut reopened: Option<D> = None;
+    let mut resumes = 0_usize;
+    let mut stalled = 0_usize;
+    let mut high = 0_u64;
+
+    let total = loop {
+        let current: &T = match &reopened {
+            Some(device) => device.borrow(),
+            None => dev,
+        };
+        // The recovery reset, gated on nothing having reached `out`. The gate is the
+        // inner `Result`: an `Err` is a failure the helper may answer with a bus reset and
+        // one more attempt, and an `Ok(Err(_))` is a failure that is already the answer.
+        // Expressing it this way keeps the reset in its one home instead of growing a
+        // second, subtly different copy here: the reset/re-open seam is a scheduled
+        // change to that home, and a copy would not receive it.
+        let attempted = host::reset_and_retry_once(
+            current,
+            clock,
+            &mut *progress,
+            async |_attempt, progress| match one_attempt(current, alt, &mut output, progress).await {
+                Err(error) if !output.touched() => Err(error),
+                answered => Ok(answered),
+            },
+        )
+        .await
+        .and_then(|answered| answered);
+
+        let error = match attempted {
+            Ok(total) => break total,
+            Err(error) => error,
+        };
+        let reached = output.received();
+        if reached == 0 || resumes >= max_resumes || !error.is_recoverable() {
+            return Err(error);
+        }
+        if reached > high {
+            high = reached;
+            stalled = 0;
+        } else {
+            stalled += 1;
+            if stalled >= STALLED_RESUMES {
+                progress(Progress::Note(format!(
+                    "giving up: {stalled} resumes in a row failed before reaching the {high} bytes the                      first interruption got to"
+                )));
+                return Err(error);
+            }
+        }
+        resumes += 1;
+        progress(Progress::Note(format!(
+            "read interrupted after {reached} bytes ({error}); waiting for the gadget to return (resume \
+             {resumes} of {max_resumes})"
+        )));
+        match reopen(&mut *progress).await {
+            Ok(device) => reopened = Some(device),
+            Err(failure) => {
+                progress(Progress::Note(format!("the gadget did not return: {failure}")));
+                return Err(error);
+            }
+        }
+        progress(Progress::Note(format!(
+            "gadget is back; resuming at offset {}, re-reading {} bytes already delivered",
+            output.position(),
+            output.written()
+        )));
+    };
+
     progress(Progress::Note(complete_note(total)));
     Ok(total)
 }
@@ -133,6 +259,7 @@ async fn one_attempt<T: LocalUsbTransport, S: AsyncSink>(
     output: &mut Output<'_, S>,
     progress: ProgressSink<'_>,
 ) -> Result<u64> {
+    output.begin_attempt();
     let info = read_info(dev).await?;
     // The descriptors, then one line per alt, then which alt is being claimed and why:
     // the C's `dfu.c:794`, `:808` and `core.c:159`, `:162`, `:177`, and the facts an
@@ -341,16 +468,42 @@ struct Output<'a, S> {
     limit: Option<u64>,
     written: u64,
     touched: bool,
+    /// Where in the alt the first byte handed to `out` is.
+    base: u64,
+    /// Bytes of the current upload still to be dropped before they reach `out`: the
+    /// range's offset, and on a resume what an earlier attempt already delivered.
+    skip: u64,
+    /// Bytes the current upload has moved, dropped or kept.
+    received: u64,
 }
 
 impl<'a, S: AsyncSink> Output<'a, S> {
-    fn new(out: &'a mut S, limit: Option<u64>) -> Self {
+    fn new(out: &'a mut S, limit: Option<u64>, base: u64) -> Self {
         Self {
             out,
             limit,
             written: 0,
             touched: false,
+            base,
+            skip: base,
+            received: 0,
         }
+    }
+
+    /// A new upload starts at block 0: drop everything up to where the output stands.
+    fn begin_attempt(&mut self) {
+        self.skip = self.position();
+        self.received = 0;
+    }
+
+    /// Where in the alt the next byte for `out` is.
+    const fn position(&self) -> u64 {
+        self.base.saturating_add(self.written)
+    }
+
+    /// Bytes the current upload has moved so far.
+    const fn received(&self) -> u64 {
+        self.received
     }
 
     /// Bytes `out` has accepted.
@@ -383,6 +536,12 @@ impl<'a, S: AsyncSink> Output<'a, S> {
     /// # Errors
     /// [`Error::Io`], naming the offset the sink refused at.
     async fn write(&mut self, block: &[u8]) -> Result<()> {
+        self.received = self.received.saturating_add(u64::try_from(block.len()).unwrap_or(u64::MAX));
+        let drop = usize::try_from(self.skip).unwrap_or(usize::MAX).min(block.len());
+        self.skip = self.skip.saturating_sub(u64::try_from(drop).unwrap_or(u64::MAX));
+        let Some(block) = block.get(drop..) else {
+            return Ok(());
+        };
         // `saturating_sub` and `get`, not `-` and `[..]`. Both are safe here — the loop
         // only calls this while `!is_full()`, so `written < cap`, and `take` is capped
         // by `block.len()` — but the invariants live in the caller, and a library crate
@@ -2007,5 +2166,197 @@ mod tests {
         assert_eq!(streamed.class_requests(), plain.class_requests(), "the same requests");
         assert_eq!(said_streamed, said_plain, "the same progress");
         Ok(())
+    }
+
+    // -----------------------------------------------------------------
+    // Ranges and resuming.
+    // -----------------------------------------------------------------
+
+    use super::read_range_to;
+    use crate::progress::ProgressSink;
+    use crate::stream::SyncSink;
+
+    /// A `reopen` that hands back the same fake after counting the call: the gadget
+    /// re-enumerating, as far as the operation can tell.
+    fn same_gadget<'a>(
+        device: &'a FakeGadget,
+        calls: &'a core::cell::Cell<usize>,
+    ) -> impl AsyncFnMut(ProgressSink<'_>) -> crate::error::Result<&'a FakeGadget> {
+        async move |_progress: ProgressSink<'_>| {
+            calls.set(calls.get() + 1);
+            Ok(device)
+        }
+    }
+
+    #[test]
+    fn a_range_skips_to_the_offset_and_stops_at_the_length() -> TestResult {
+        let device = gadget(100_000);
+        device.preload(0, pattern(100_000));
+        let clock = RecordingClock::new();
+        let calls = core::cell::Cell::new(0);
+        let mut out = Vec::new();
+        let mut said = Vec::new();
+
+        let total = block_on(read_range_to(
+            &device,
+            &mut same_gadget(&device, &calls),
+            &clock,
+            &AltSel::Default,
+            5_000,
+            Some(3_000),
+            &mut SyncSink(&mut out),
+            &mut record(&mut said),
+        ))?;
+
+        assert_eq!(total, 3_000);
+        assert_eq!(out, pattern(100_000)[5_000..8_000]);
+        assert_eq!(calls.get(), 0, "nothing failed, so nothing reconnected");
+        Ok(())
+    }
+
+    #[test]
+    fn a_fault_mid_read_reconnects_and_resumes_without_a_gap_or_a_repeat() -> TestResult {
+        let size = 30 * 4096 + 100;
+        let device = gadget(size as u64);
+        device.preload(0, pattern(size));
+        device.inject(When::ClassBlock(request::UPLOAD, 10), Fault::NoDevice);
+        let clock = RecordingClock::new();
+        let calls = core::cell::Cell::new(0);
+        let mut out = Vec::new();
+        let mut said = Vec::new();
+
+        let total = block_on(read_range_to(
+            &device,
+            &mut same_gadget(&device, &calls),
+            &clock,
+            &AltSel::Default,
+            0,
+            None,
+            &mut SyncSink(&mut out),
+            &mut record(&mut said),
+        ))?;
+
+        assert_eq!(total, size as u64);
+        assert!(out == pattern(size), "the image is whole and in order");
+        assert_eq!(calls.get(), 1);
+        let said = notes(&said);
+        assert!(
+            said.iter().any(|line| line.contains("read interrupted after 40960 bytes")),
+            "{said:?}"
+        );
+        assert!(
+            said.iter().any(|line| line.contains("resuming at offset 40960")),
+            "{said:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_range_resumes_inside_the_range() -> TestResult {
+        let size = 40 * 4096;
+        let device = gadget(size as u64);
+        device.preload(0, pattern(size));
+        device.inject(When::ClassBlock(request::UPLOAD, 20), Fault::Stall);
+        let clock = RecordingClock::new();
+        let calls = core::cell::Cell::new(0);
+        let mut out = Vec::new();
+        let mut said = Vec::new();
+
+        let total = block_on(read_range_to(
+            &device,
+            &mut same_gadget(&device, &calls),
+            &clock,
+            &AltSel::Default,
+            10_000,
+            Some(100_000),
+            &mut SyncSink(&mut out),
+            &mut record(&mut said),
+        ))?;
+
+        assert_eq!(total, 100_000);
+        assert!(out == pattern(size)[10_000..110_000]);
+        assert_eq!(calls.get(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_fault_that_will_not_clear_ends_the_read_after_two_stalled_resumes() {
+        let size = 30 * 4096;
+        let device = gadget(size as u64);
+        device.preload(0, pattern(size));
+        device.inject_times(When::ClassBlock(request::UPLOAD, 10), Fault::NoDevice, 100);
+        let clock = RecordingClock::new();
+        let calls = core::cell::Cell::new(0);
+        let mut out = Vec::new();
+        let mut said = Vec::new();
+
+        let outcome = block_on(read_range_to(
+            &device,
+            &mut same_gadget(&device, &calls),
+            &clock,
+            &AltSel::Default,
+            0,
+            None,
+            &mut SyncSink(&mut out),
+            &mut record(&mut said),
+        ));
+
+        assert!(matches!(outcome, Err(Error::Usb(_) | Error::UsbWhile { .. })), "{outcome:?}");
+        assert_eq!(calls.get(), 2, "the first failure and one more resume that got no further");
+        assert_eq!(out, pattern(size)[..10 * 4096], "what arrived is kept, once");
+        assert!(notes(&said).iter().any(|line| line.contains("giving up")));
+    }
+
+    #[test]
+    fn nothing_reconnects_before_the_first_byte() {
+        let device = gadget(10_000);
+        device.preload(0, pattern(10_000));
+        device.inject_times(When::ClassBlock(request::UPLOAD, 0), Fault::NoDevice, 10);
+        let clock = RecordingClock::new();
+        let calls = core::cell::Cell::new(0);
+        let mut out = Vec::new();
+        let mut said = Vec::new();
+
+        let outcome = block_on(read_range_to(
+            &device,
+            &mut same_gadget(&device, &calls),
+            &clock,
+            &AltSel::Default,
+            0,
+            None,
+            &mut SyncSink(&mut out),
+            &mut record(&mut said),
+        ));
+
+        assert!(outcome.is_err());
+        assert_eq!(calls.get(), 0, "an absent device fails at once");
+    }
+
+    #[test]
+    fn a_gadget_that_does_not_come_back_ends_the_read_with_the_original_error() {
+        let size = 30 * 4096;
+        let device = gadget(size as u64);
+        device.preload(0, pattern(size));
+        device.inject(When::ClassBlock(request::UPLOAD, 10), Fault::NoDevice);
+        let clock = RecordingClock::new();
+        let mut out = Vec::new();
+        let mut said = Vec::new();
+        let mut gone = async |_progress: ProgressSink<'_>| -> crate::error::Result<&FakeGadget> {
+            Err(Error::NotDfu)
+        };
+
+        let outcome = block_on(read_range_to(
+            &device,
+            &mut gone,
+            &clock,
+            &AltSel::Default,
+            0,
+            None,
+            &mut SyncSink(&mut out),
+            &mut record(&mut said),
+        ));
+
+        assert!(matches!(outcome, Err(Error::Usb(_) | Error::UsbWhile { .. })), "{outcome:?}");
+        assert!(notes(&said).iter().any(|line| line.contains("did not return")));
     }
 }
