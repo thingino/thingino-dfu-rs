@@ -255,7 +255,9 @@ impl fmt::Display for UsbError {
         if let Some(len) = self.len {
             write!(f, ", {len} bytes")?;
         }
-        if let Some(timeout) = self.timeout {
+        // The deadline is context for a timeout only: on a fault or a disconnect it
+        // read as "timeout 5s" and sent a bug report after the wrong cause.
+        if let Some(timeout) = self.timeout.filter(|_| self.kind == UsbErrorKind::Timeout) {
             write!(f, ", timeout {timeout:?}")?;
         }
         if let Some(transferred) = self.transferred {
@@ -288,6 +290,25 @@ mod tests {
     /// nothing checks: this crate cannot call `tdfu_core::Error::is_recoverable`, so a
     /// reclassification over there would leave a contradicting word here and every test
     /// would still pass. One statement of the classes, in the crate that owns them.
+    #[test]
+    fn only_a_timeout_mentions_the_deadline() {
+        use super::{Pipe, UsbError};
+        use crate::types::Direction;
+        use core::time::Duration;
+
+        let pipe = Pipe::Control {
+            direction: Direction::In,
+            request: 2,
+        };
+        let deadline = Duration::from_secs(5);
+        for kind in [UsbErrorKind::Fault, UsbErrorKind::Stall, UsbErrorKind::NoDevice] {
+            let text = UsbError::new(kind, pipe).with_timeout(deadline).to_string();
+            assert!(!text.contains("timeout"), "{text}");
+        }
+        let text = UsbError::new(UsbErrorKind::Timeout, pipe).with_timeout(deadline).to_string();
+        assert!(text.contains("timeout 5s"), "{text}");
+    }
+
     #[test]
     fn every_kind_is_accounted_for() {
         fn accounted_for(kind: &UsbErrorKind) -> bool {
