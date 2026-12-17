@@ -181,17 +181,18 @@ where
         // Expressing it this way keeps the reset in its one home instead of growing a
         // second, subtly different copy here: the reset/re-open seam is a scheduled
         // change to that home, and a copy would not receive it.
-        let attempted = host::reset_and_retry_once(
-            current,
-            clock,
-            &mut *progress,
-            async |_attempt, progress| match one_attempt(current, alt, &mut output, progress).await {
-                Err(error) if !output.touched() => Err(error),
-                answered => Ok(answered),
-            },
-        )
-        .await
-        .and_then(|answered| answered);
+        let attempted =
+            host::reset_and_retry_once(
+                current,
+                clock,
+                &mut *progress,
+                async |_attempt, progress| match one_attempt(current, alt, &mut output, progress).await {
+                    Err(error) if !output.touched() => Err(error),
+                    answered => Ok(answered),
+                },
+            )
+            .await
+            .and_then(|answered| answered);
 
         let error = match attempted {
             Ok(total) => break total,
@@ -536,7 +537,9 @@ impl<'a, S: AsyncSink> Output<'a, S> {
     /// # Errors
     /// [`Error::Io`], naming the offset the sink refused at.
     async fn write(&mut self, block: &[u8]) -> Result<()> {
-        self.received = self.received.saturating_add(u64::try_from(block.len()).unwrap_or(u64::MAX));
+        self.received = self
+            .received
+            .saturating_add(u64::try_from(block.len()).unwrap_or(u64::MAX));
         let drop = usize::try_from(self.skip).unwrap_or(usize::MAX).min(block.len());
         self.skip = self.skip.saturating_sub(u64::try_from(drop).unwrap_or(u64::MAX));
         let Some(block) = block.get(drop..) else {
@@ -2241,7 +2244,8 @@ mod tests {
         assert_eq!(calls.get(), 1);
         let said = notes(&said);
         assert!(
-            said.iter().any(|line| line.contains("read interrupted after 40960 bytes")),
+            said.iter()
+                .any(|line| line.contains("read interrupted after 40960 bytes")),
             "{said:?}"
         );
         assert!(
@@ -2301,8 +2305,15 @@ mod tests {
             &mut record(&mut said),
         ));
 
-        assert!(matches!(outcome, Err(Error::Usb(_) | Error::UsbWhile { .. })), "{outcome:?}");
-        assert_eq!(calls.get(), 2, "the first failure and one more resume that got no further");
+        assert!(
+            matches!(outcome, Err(Error::Usb(_) | Error::UsbWhile { .. })),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            calls.get(),
+            2,
+            "the first failure and one more resume that got no further"
+        );
         assert_eq!(out, pattern(size)[..10 * 4096], "what arrived is kept, once");
         assert!(notes(&said).iter().any(|line| line.contains("giving up")));
     }
@@ -2341,9 +2352,7 @@ mod tests {
         let clock = RecordingClock::new();
         let mut out = Vec::new();
         let mut said = Vec::new();
-        let mut gone = async |_progress: ProgressSink<'_>| -> crate::error::Result<&FakeGadget> {
-            Err(Error::NotDfu)
-        };
+        let mut gone = async |_progress: ProgressSink<'_>| -> crate::error::Result<&FakeGadget> { Err(Error::NotDfu) };
 
         let outcome = block_on(read_range_to(
             &device,
@@ -2356,7 +2365,10 @@ mod tests {
             &mut record(&mut said),
         ));
 
-        assert!(matches!(outcome, Err(Error::Usb(_) | Error::UsbWhile { .. })), "{outcome:?}");
+        assert!(
+            matches!(outcome, Err(Error::Usb(_) | Error::UsbWhile { .. })),
+            "{outcome:?}"
+        );
         assert!(notes(&said).iter().any(|line| line.contains("did not return")));
     }
 }

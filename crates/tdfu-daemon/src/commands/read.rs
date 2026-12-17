@@ -118,10 +118,7 @@ pub struct Range {
 
 impl Range {
     /// The whole alt, which is what `CMD_READ` answers with.
-    pub const WHOLE: Self = Self {
-        offset: 0,
-        limit: None,
-    };
+    pub const WHOLE: Self = Self { offset: 0, limit: None };
 
     /// The wire form, where a length of 0 means "to the end".
     #[must_use]
@@ -192,10 +189,17 @@ where
     // After a fault that re-enumerates the gadget the read waits for it at the same
     // port, as a command's own wait does, and carries on.
     let mut reopen = async |progress: tdfu_core::progress::ProgressSink<'_>| {
-        await_gadget(&state.backend, &state.clock, state.window, &target, Some(&alt), progress)
-            .await
-            .map(|gadget| gadget.device)
-            .map_err(WaitFailure::into_error)
+        await_gadget(
+            &state.backend,
+            &state.clock,
+            state.window,
+            &target,
+            Some(&alt),
+            progress,
+        )
+        .await
+        .map(|gadget| gadget.device)
+        .map_err(WaitFailure::into_error)
     };
     match state.read_staging {
         ReadStaging::TwoPass => {
@@ -987,7 +991,15 @@ mod tests {
         let mut state = daemon(backend, scratch.root());
         block_on(seen(&mut state))?;
         let mut conn = LoopbackConn::raw();
-        let reply = block_on(super::handle_within(&mut conn, &mut state, 0, &[], None, super::Range::WHOLE, 4096))?;
+        let reply = block_on(super::handle_within(
+            &mut conn,
+            &mut state,
+            0,
+            &[],
+            None,
+            super::Range::WHOLE,
+            4096,
+        ))?;
 
         let super::Reply::Error(message) = reply else {
             return Err("a read past the ceiling must be refused".into());

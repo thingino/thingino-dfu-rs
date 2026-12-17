@@ -305,7 +305,9 @@ mod tests {
             let text = UsbError::new(kind, pipe).with_timeout(deadline).to_string();
             assert!(!text.contains("timeout"), "{text}");
         }
-        let text = UsbError::new(UsbErrorKind::Timeout, pipe).with_timeout(deadline).to_string();
+        let text = UsbError::new(UsbErrorKind::Timeout, pipe)
+            .with_timeout(deadline)
+            .to_string();
         assert!(text.contains("timeout 5s"), "{text}");
     }
 

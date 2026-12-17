@@ -1007,10 +1007,7 @@ impl Session<'_> {
             let Some(out) = self.loaded.read.as_mut() else {
                 return Err(disagreement("-r reached the wire with no open file behind it"));
             };
-            match self
-                .client
-                .read_to(doing::READ, out, &path, limit, &mut self.bar, err)
-            {
+            match self.client.read_to(doing::READ, out, &path, limit, &mut self.bar, err) {
                 Err(RemoteError::Refused(message))
                     if ranged.is_some() && request != whole && message.ends_with(": unknown command") =>
                 {

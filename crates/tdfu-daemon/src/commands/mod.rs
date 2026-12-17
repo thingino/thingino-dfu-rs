@@ -383,7 +383,17 @@ where
             alt,
             offset,
             length,
-        } => read::handle_range(conn, state, index, &variant, &alt, read::Range::from_wire(offset, length)).await,
+        } => {
+            read::handle_range(
+                conn,
+                state,
+                index,
+                &variant,
+                &alt,
+                read::Range::from_wire(offset, length),
+            )
+            .await
+        }
         // The state string, no NUL, `strlen` bytes
         // (`dfu-remote/main.c:734`).
         Request::Status => Ok(Reply::Ok(state.activity().wire_str().as_bytes().to_vec())),

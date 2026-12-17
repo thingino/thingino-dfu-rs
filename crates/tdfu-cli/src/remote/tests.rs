@@ -1256,7 +1256,10 @@ fn size_asks_the_daemon_for_only_that_many_bytes() -> TestResult {
     assert!(outcome.err.contains("Saved 4096 bytes to"), "{}", outcome.err);
     let (command, payload) = transcript.requests.get(1).ok_or("the read never reached the wire")?;
     assert_eq!(*command, Command::ReadRange.wire_byte());
-    assert_eq!(&payload[payload.len() - 16..], [&0_u64.to_be_bytes()[..], &4096_u64.to_be_bytes()[..]].concat());
+    assert_eq!(
+        &payload[payload.len() - 16..],
+        [&0_u64.to_be_bytes()[..], &4096_u64.to_be_bytes()[..]].concat()
+    );
     Ok(())
 }
 
