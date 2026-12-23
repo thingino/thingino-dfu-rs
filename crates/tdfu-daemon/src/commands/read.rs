@@ -43,7 +43,7 @@ use super::device::{Target, WaitFailure, await_gadget};
 use super::report::{Io, Outbox, Queue, pump, pump_with};
 use super::staging::Staged;
 use super::state::{Activity, DaemonState, ReadStaging};
-use super::{Reply, Wire, parse_alt, variant_field};
+use super::{Reply, Wire, on_heap, parse_alt, variant_field};
 use crate::errors::{DaemonError, wire_message};
 
 /// How much of a staged image is sent at a time.
@@ -171,14 +171,16 @@ where
         conn,
         Command::Read,
         &queue,
-        await_gadget(
-            &state.backend,
-            &state.clock,
-            state.window,
-            &target,
-            Some(&alt),
-            &mut sink,
-        ),
+        on_heap(|| {
+            await_gadget(
+                &state.backend,
+                &state.clock,
+                state.window,
+                &target,
+                Some(&alt),
+                &mut sink,
+            )
+        }),
     )
     .await?
     {
@@ -189,14 +191,16 @@ where
     // After a fault that re-enumerates the gadget the read waits for it at the same
     // port, as a command's own wait does, and carries on.
     let mut reopen = async |progress: tdfu_core::progress::ProgressSink<'_>| {
-        await_gadget(
-            &state.backend,
-            &state.clock,
-            state.window,
-            &target,
-            Some(&alt),
-            progress,
-        )
+        on_heap(|| {
+            await_gadget(
+                &state.backend,
+                &state.clock,
+                state.window,
+                &target,
+                Some(&alt),
+                progress,
+            )
+        })
         .await
         .map(|gadget| gadget.device)
         .map_err(WaitFailure::into_error)
@@ -269,6 +273,7 @@ where
             ));
         };
         let mut tee = Tee::new(file, &mut crc, ceiling);
+        let mut into = SyncSink(&mut tee);
         let outcome = pump(
             conn,
             Command::Read,
@@ -277,16 +282,7 @@ where
             // a device that never sends a short block is stopped by the sink at
             // [`CEILING`], which is what this reply can carry, rather than followed
             // until the filesystem fills with the daemon wholly occupied by it.
-            ops::read_range_to(
-                device,
-                reopen,
-                clock,
-                alt,
-                range.offset,
-                range.limit,
-                &mut SyncSink(&mut tee),
-                sink,
-            ),
+            on_heap(|| ops::read_range_to(device, reopen, clock, alt, range.offset, range.limit, &mut into, sink)),
         )
         .await?;
         (outcome, tee.capped(), tee.written())
@@ -364,20 +360,12 @@ where
     let outcome = {
         let mut nowhere = std::io::sink();
         let mut tee = Tee::new(&mut nowhere, &mut crc, ceiling);
+        let mut into = SyncSink(&mut tee);
         let outcome = pump(
             conn,
             Command::Read,
             queue,
-            ops::read_range_to(
-                device,
-                reopen,
-                clock,
-                alt,
-                range.offset,
-                range.limit,
-                &mut SyncSink(&mut tee),
-                sink,
-            ),
+            on_heap(|| ops::read_range_to(device, reopen, clock, alt, range.offset, range.limit, &mut into, sink)),
         )
         .await?;
         (outcome, tee.capped(), tee.written())
@@ -409,16 +397,18 @@ where
             Command::Read,
             &Queue::new(),
             io,
-            ops::read_range_to(
-                device,
-                reopen,
-                clock,
-                alt,
-                range.offset,
-                Some(total),
-                &mut out,
-                &mut quiet,
-            ),
+            on_heap(|| {
+                ops::read_range_to(
+                    device,
+                    reopen,
+                    clock,
+                    alt,
+                    range.offset,
+                    Some(total),
+                    &mut out,
+                    &mut quiet,
+                )
+            }),
         )
         .await?;
         (second, out.crc.finalize())

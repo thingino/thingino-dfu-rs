@@ -251,10 +251,10 @@ where
     let reply = match cmd {
         // A write takes the device itself, once its image has arrived and been checked:
         // an upload that is still coming in must not hold the bus.
-        Command::Write => write::streamed(conn, state, len).await?,
+        Command::Write => on_heap(|| write::streamed(conn, state, len)).await?,
         Command::Bootstrap => match admit(conn, state, cmd).await? {
             Admission::Run(permit) => {
-                let reply = bootstrap::streamed(conn, state, len).await?;
+                let reply = on_heap(|| bootstrap::streamed(conn, state, len)).await?;
                 drop(permit);
                 reply
             }
@@ -357,6 +357,19 @@ where
     }
 }
 
+/// Build a future on the heap, without it passing through the caller's stack frame.
+///
+/// For the commands and transfers that move an image. Inline, the state of the largest is
+/// part of every connection's, and on a microcontroller that is the daemon's stack: a read
+/// left 4 KB of 48 there. A plain `Box::pin` at the call builds the future in the caller's
+/// frame, which keeps that room for as long as the caller runs; this frame is gone before
+/// the first poll.
+#[inline(never)]
+fn on_heap<F: Future>(build: impl FnOnce() -> F) -> core::pin::Pin<Box<F>> {
+    Box::pin(build())
+}
+
+/// Run a decoded request. What moves an image runs [`on_heap`].
 async fn run<W, B, C>(conn: &mut W, state: &mut DaemonState<B, C>, request: Request) -> Result<Reply, DaemonError>
 where
     W: Wire,
@@ -364,9 +377,11 @@ where
     C: Sleeper,
 {
     match request {
-        Request::Discover => discover::handle(state, false).await,
-        Request::DiscoverPorts => discover::handle(state, true).await,
-        Request::Bootstrap { index, variant, blobs } => bootstrap::handle(conn, state, index, &variant, blobs).await,
+        Request::Discover => on_heap(|| discover::handle(state, false)).await,
+        Request::DiscoverPorts => on_heap(|| discover::handle(state, true)).await,
+        Request::Bootstrap { index, variant, blobs } => {
+            on_heap(|| bootstrap::handle(conn, state, index, &variant, blobs)).await
+        }
         // The wipe token written to the `erase` alt **is** the whole-chip
         // erase, routed to the grace-and-blank-check path rather than a generic
         // download (`dfu-remote/main.c:500-535`). There is no erase command on the wire.
@@ -374,9 +389,11 @@ where
         // `strcmp`s a NUL-terminated copy, so `"erase\0junk"` wipes a chip for it, and
         // an earlier implementation reproduced that and *widened* the set of payloads
         // that erase a flash.
-        Request::Write { .. } if request_is_erase(&request) => write::erase(conn, state, &request).await,
-        Request::Write { .. } => write::handle(conn, state, &request).await,
-        Request::Read { index, variant, alt } => read::handle(conn, state, index, &variant, alt.as_deref()).await,
+        Request::Write { .. } if request_is_erase(&request) => on_heap(|| write::erase(conn, state, &request)).await,
+        Request::Write { .. } => on_heap(|| write::handle(conn, state, &request)).await,
+        Request::Read { index, variant, alt } => {
+            on_heap(|| read::handle(conn, state, index, &variant, alt.as_deref())).await
+        }
         Request::ReadRange {
             index,
             variant,
@@ -384,14 +401,16 @@ where
             offset,
             length,
         } => {
-            read::handle_range(
-                conn,
-                state,
-                index,
-                &variant,
-                &alt,
-                read::Range::from_wire(offset, length),
-            )
+            on_heap(|| {
+                read::handle_range(
+                    conn,
+                    state,
+                    index,
+                    &variant,
+                    &alt,
+                    read::Range::from_wire(offset, length),
+                )
+            })
             .await
         }
         // The state string, no NUL, `strlen` bytes
@@ -419,9 +438,9 @@ where
             Ok(Reply::ok())
         }
         Request::Info => Ok(Reply::Ok(info(state).encode())),
-        Request::Diag { index } => diag::handle(state, index).await,
-        Request::DumpRom { index } => dump_rom::handle(state, index).await,
-        Request::Reboot { index } => reboot::handle(conn, state, index).await,
+        Request::Diag { index } => on_heap(|| diag::handle(state, index)).await,
+        Request::DumpRom { index } => on_heap(|| dump_rom::handle(state, index)).await,
+        Request::Reboot { index } => on_heap(|| reboot::handle(conn, state, index)).await,
         // `Request` is `#[non_exhaustive]` and lives in another crate. A command added
         // to the protocol without a handler here answers `unknown command` rather
         // than being silently ignored.

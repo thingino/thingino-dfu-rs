@@ -57,7 +57,7 @@ use super::fields::{Fields, Refusal};
 use super::report::{Intake, Io, Queue, pump, pump_with};
 use super::staging::Staged;
 use super::state::{Activity, Busy, DaemonState, Permit};
-use super::{Reply, Wire, parse_alt, run_whole, variant_field};
+use super::{Reply, Wire, on_heap, parse_alt, run_whole, variant_field};
 use crate::errors::{DaemonError, wire_message};
 
 /// The CRC refusal (`dfu-remote/main.c:498`).
@@ -116,14 +116,16 @@ where
         conn,
         Command::Write,
         &queue,
-        await_gadget(
-            &state.backend,
-            &state.clock,
-            state.window,
-            &target,
-            Some(&alt),
-            &mut sink,
-        ),
+        on_heap(|| {
+            await_gadget(
+                &state.backend,
+                &state.clock,
+                state.window,
+                &target,
+                Some(&alt),
+                &mut sink,
+            )
+        }),
     )
     .await?
     {
@@ -228,7 +230,7 @@ where
         conn,
         Command::Write,
         &queue,
-        await_gadget(&state.backend, &state.clock, state.window, &target, None, &mut sink),
+        on_heap(|| await_gadget(&state.backend, &state.clock, state.window, &target, None, &mut sink)),
     )
     .await?
     {
@@ -324,14 +326,16 @@ where
         conn,
         Command::Write,
         &queue,
-        await_gadget(
-            &state.backend,
-            &state.clock,
-            state.window,
-            &target,
-            Some(alt),
-            &mut sink,
-        ),
+        on_heap(|| {
+            await_gadget(
+                &state.backend,
+                &state.clock,
+                state.window,
+                &target,
+                Some(alt),
+                &mut sink,
+            )
+        }),
     )
     .await?
     {
@@ -356,7 +360,7 @@ where
             Command::Write,
             &queue,
             io,
-            ops::write_from(&gadget.device, &state.clock, alt, image_len, &mut source, &mut sink),
+            on_heap(|| ops::write_from(&gadget.device, &state.clock, alt, image_len, &mut source, &mut sink)),
         )
         .await?
     };
@@ -431,7 +435,7 @@ where
             conn,
             Command::Write,
             &queue,
-            ops::verify_with(device, clock, alt, len, &mut read_back, &mut sink),
+            on_heap(|| ops::verify_with(device, clock, alt, len, &mut read_back, &mut sink)),
         )
         .await?
     };
@@ -554,14 +558,16 @@ where
         conn,
         Command::Write,
         &queue,
-        await_gadget(
-            &state.backend,
-            &state.clock,
-            state.window,
-            &target,
-            Some(alt),
-            &mut sink,
-        ),
+        on_heap(|| {
+            await_gadget(
+                &state.backend,
+                &state.clock,
+                state.window,
+                &target,
+                Some(alt),
+                &mut sink,
+            )
+        }),
     )
     .await?
     {
@@ -579,7 +585,7 @@ where
         conn,
         Command::Write,
         &queue,
-        ops::write_from(&gadget.device, &state.clock, alt, image_len, &mut source, &mut sink),
+        on_heap(|| ops::write_from(&gadget.device, &state.clock, alt, image_len, &mut source, &mut sink)),
     )
     .await?;
     if let Err(error) = written {
