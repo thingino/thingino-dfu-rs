@@ -65,13 +65,24 @@ impl AsyncSink for SyncSink<'_> {
 #[derive(Debug, Clone)]
 pub struct SliceSource<'a> {
     rest: &'a [u8],
+    hold: Option<usize>,
 }
 
 impl<'a> SliceSource<'a> {
     /// A source that yields `data` and then ends.
     #[must_use]
     pub const fn new(data: &'a [u8]) -> Self {
-        Self { rest: data }
+        Self { rest: data, hold: None }
+    }
+
+    /// The same source, read at most `bytes` at a time: whoever streams from it then
+    /// holds a piece of that size rather than a copy of the whole slice.
+    #[must_use]
+    pub const fn held_to(self, bytes: usize) -> Self {
+        Self {
+            rest: self.rest,
+            hold: Some(bytes),
+        }
     }
 
     /// How many bytes are left.
@@ -92,6 +103,63 @@ impl AsyncSource for SliceSource<'_> {
         buf.copy_from_slice(head);
         self.rest = tail;
         Ok(())
+    }
+
+    fn hold_at_most(&self) -> Option<usize> {
+        self.hold
+    }
+}
+
+/// Bytes held as separate pieces, yielded in order as one stream: an image received a
+/// piece at a time and never joined, because a device without external RAM may have no
+/// single block as large as the whole of it.
+#[derive(Debug, Clone)]
+pub struct PieceSource<'a> {
+    pieces: &'a [Vec<u8>],
+    /// The piece size they were cut to, which is what a reader may hold of them.
+    hold: usize,
+    /// The piece being read and how far into it.
+    piece: usize,
+    offset: usize,
+}
+
+impl<'a> PieceSource<'a> {
+    /// A source that yields every byte of `pieces`, in order, and then ends; `hold` is
+    /// the size they were cut to (the last may be shorter).
+    #[must_use]
+    pub const fn new(pieces: &'a [Vec<u8>], hold: usize) -> Self {
+        Self {
+            pieces,
+            hold,
+            piece: 0,
+            offset: 0,
+        }
+    }
+}
+
+impl AsyncSource for PieceSource<'_> {
+    async fn read_exact(&mut self, mut buf: &mut [u8]) -> io::Result<()> {
+        while !buf.is_empty() {
+            let Some(rest) = self.pieces.get(self.piece).and_then(|piece| piece.get(self.offset..)) else {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the pieces ran out"));
+            };
+            if rest.is_empty() {
+                self.piece += 1;
+                self.offset = 0;
+                continue;
+            }
+            let n = rest.len().min(buf.len());
+            let (head, tail) = buf.split_at_mut(n);
+            head.copy_from_slice(&rest[..n]);
+            self.offset += n;
+            buf = tail;
+        }
+        Ok(())
+    }
+
+    /// One piece: whoever reads it holds no more than the pieces already are.
+    fn hold_at_most(&self) -> Option<usize> {
+        Some(self.hold)
     }
 }
 

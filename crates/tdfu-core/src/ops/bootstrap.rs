@@ -2,11 +2,15 @@
 
 use tdfu_usb::LocalUsbTransport;
 
-use crate::bootrom::{self, SPL_ENTRY_ADDR, SPL_LOAD_ADDR, STAGE1_ALIGN, UBOOT_ADDR, pad_stage1};
+use crate::bootrom::{self, SPL_ENTRY_ADDR, SPL_LOAD_ADDR, STAGE1_ALIGN, UBOOT_ADDR};
 use crate::clock::Sleeper;
 use crate::error::Result;
 use crate::progress::{Phase, Progress, ProgressSink};
 use crate::stream::{AsyncSource, Padded, SliceSource};
+
+/// How much of the stage-1 image one bulk transfer takes: it streams from the slice in
+/// pieces this size, as U-Boot streams from a daemon's intake.
+pub const STAGE1_PIECE: usize = 4 * 1024;
 
 /// How long to wait after `PROG_STAGE1` before staging U-Boot.
 pub const POST_STAGE1_SETTLE: core::time::Duration = core::time::Duration::from_secs(1);
@@ -108,20 +112,36 @@ pub async fn bootstrap_from<T: LocalUsbTransport, C: Sleeper, S: AsyncSource>(
     uboot: &mut S,
     progress: ProgressSink<'_>,
 ) -> Result<()> {
-    // Padded before anything reaches the wire, so a padding step cannot fail halfway
-    // through a bootstrap; U-Boot's zeros are added as its bytes stream past.
-    let stage1 = pad_stage1(stage1);
+    let mut spl = SliceSource::new(stage1).held_to(STAGE1_PIECE);
+    bootstrap_sources(dev, clock, stage1.len(), &mut spl, uboot_len, uboot, progress).await
+}
+
+/// [`bootstrap_from`], with the stage-1 image read from a source as well: `stage1_len`
+/// bytes of it. A daemon without external RAM keeps a T41's or an A1's 33-35 KB SPL in
+/// pieces ([`PieceSource`](crate::stream::PieceSource)), having no single block that
+/// large once its network is up.
+///
+/// # Errors
+/// As [`bootstrap_from`], with [`Error::Io`](crate::Error::Io) for either source.
+pub async fn bootstrap_sources<T: LocalUsbTransport, C: Sleeper, S1: AsyncSource, S2: AsyncSource>(
+    dev: &T,
+    clock: &C,
+    stage1_len: usize,
+    stage1: &mut S1,
+    uboot_len: usize,
+    uboot: &mut S2,
+    progress: ProgressSink<'_>,
+) -> Result<()> {
+    // Both images are padded as they stream past, never copied to be padded.
+    let stage1_padded = stage1_len.next_multiple_of(STAGE1_ALIGN);
     let uboot_padded = uboot_len.next_multiple_of(STAGE1_ALIGN);
 
     progress(Progress::Phase(Phase::Stage1));
     progress(Progress::Debug(format!(
-        "stage 1: {} bytes to {SPL_LOAD_ADDR:#010x}, entered at {SPL_ENTRY_ADDR:#010x}",
-        stage1.len()
+        "stage 1: {stage1_padded} bytes to {SPL_LOAD_ADDR:#010x}, entered at {SPL_ENTRY_ADDR:#010x}"
     )));
-    bootrom::load_to_memory(dev, clock, SPL_LOAD_ADDR, &stage1, &mut *progress).await?;
-    // Freed before U-Boot streams through: on a daemon without external RAM that stretch
-    // is the bootstrap's lowest free memory, and the padded copy is up to 34 KB.
-    drop(stage1);
+    let mut padded = Padded::new(stage1, stage1_len);
+    bootrom::load_from(dev, clock, SPL_LOAD_ADDR, stage1_padded, &mut padded, &mut *progress).await?;
     bootrom::prog_stage1(dev, clock, SPL_ENTRY_ADDR).await?;
 
     clock.sleep(POST_STAGE1_SETTLE).await;
@@ -151,7 +171,7 @@ mod tests {
         pid, vid,
     };
 
-    use super::{POST_STAGE1_SETTLE, STARTING_NOTE, bootstrap};
+    use super::{POST_STAGE1_SETTLE, STAGE1_PIECE, STARTING_NOTE, bootstrap};
     use crate::bootrom::{
         CONFIGURATION, SETTLE_AFTER_VENDOR_REQUEST, SPL_ENTRY_ADDR, SPL_LOAD_ADDR, STAGE1_ALIGN, UBOOT_ADDR, request,
     };
@@ -616,6 +636,72 @@ mod tests {
             Some(&[0_u8; 31][..])
         );
         assert_eq!(uploaded.get(1).and_then(|image| image.get(65..)), Some(&[0_u8; 31][..]));
+        mock.verify()
+    }
+
+    /// **A stage-1 image larger than a piece goes out in pieces, padded on the way.**
+    ///
+    /// A T41's SPL is 33 KB. Padding it into a copy beside the received one took more than
+    /// a daemon without external RAM has in one block, so it streams: one `SET_DATA_LEN`
+    /// for the padded whole, then bulk transfers of at most [`STAGE1_PIECE`], each but the
+    /// last a whole number of 512-byte packets, carrying the image and then its zeros.
+    #[test]
+    fn boot_streams_a_large_stage1_in_pieces() -> Result<(), MockError> {
+        let stage1: Vec<u8> = (0..33_141_u32)
+            .map(|i| u8::try_from(i % 251).unwrap_or_default())
+            .collect();
+        let padded_len = stage1.len().next_multiple_of(STAGE1_ALIGN);
+        assert_eq!(padded_len, 33_152);
+        let mut padded = stage1.clone();
+        padded.resize(padded_len, 0);
+        let uboot = [0x88_u8; 64];
+
+        let mut mock = MockTransport::new(bootrom()).configured(CONFIGURATION);
+        let mut expected = vec![
+            vendor_word(request::SET_DATA_ADDR, SPL_LOAD_ADDR),
+            vendor_word(request::SET_DATA_LEN, u32::try_from(padded_len).unwrap_or_default()),
+            Call::ClaimInterface(interface()),
+        ];
+        expected.extend(
+            padded
+                .chunks(STAGE1_PIECE)
+                .map(|piece| Call::BulkOut { data: piece.to_vec() }),
+        );
+        expected.push(Call::ReleaseInterface(0));
+        expected.push(vendor_word(request::PROG_STAGE1, SPL_ENTRY_ADDR));
+        expected.extend(upload(UBOOT_ADDR, &uboot));
+        expected.push(vendor(request::FLUSH_CACHE, 0, 0));
+        expected.push(vendor_word(request::PROG_STAGE2, UBOOT_ADDR));
+        for call in expected {
+            let reply = match call {
+                Call::BulkOut { ref data } => Reply::Transferred(data.len()),
+                _ => Reply::Done,
+            };
+            mock = mock.expecting(call, reply);
+        }
+
+        let clock = RecordingClock::new();
+        let mut said = Vec::new();
+        block_on(bootstrap(&mock, &clock, &stage1, &uboot, &mut record(&mut said)))
+            .map_err(|error| MockError::Script(format!("bootstrap failed: {error}")))?;
+
+        let pieces: Vec<Vec<u8>> = calls(&mock)
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::BulkOut { data } => Some(data),
+                _ => None,
+            })
+            .collect();
+        let (spl_pieces, _) = pieces.split_at(pieces.len() - 1);
+        assert_eq!(spl_pieces.len(), 9, "8 whole pieces and the tail");
+        assert!(spl_pieces.iter().all(|piece| piece.len() <= STAGE1_PIECE));
+        assert!(
+            spl_pieces[..spl_pieces.len() - 1]
+                .iter()
+                .all(|piece| piece.len() % 512 == 0),
+            "a piece ending mid-image must end on a packet boundary"
+        );
+        assert_eq!(spl_pieces.concat(), padded, "the image intact, then its zeros");
         mock.verify()
     }
 

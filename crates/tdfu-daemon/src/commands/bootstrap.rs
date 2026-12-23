@@ -34,11 +34,16 @@ use core::cmp::Ordering;
 
 use tdfu_core::clock::Sleeper;
 use tdfu_core::model::{Detection, Variant};
+use tdfu_core::stream::PieceSource;
 use tdfu_core::{Error, loader, ops};
 use tdfu_proto::{Blobs, Command};
 use tdfu_usb::LocalUsbBackend;
 
 use super::fields::{Fields, Refusal};
+
+/// The pieces a streamed request's stage-1 image is kept in: a T41's or an A1's SPL is
+/// 33-35 KB, more than a daemon without external RAM has in one block with its network up.
+const SPL_PIECE: usize = 4 * 1024;
 use super::report::{Intake, Io, Queue, pump, pump_with};
 use super::state::{Activity, DaemonState, Identity, Port};
 use super::{Reply, Wire, device, variant_field};
@@ -129,7 +134,7 @@ where
         Err(Refusal::Payload(message)) => return Ok(Reply::Error(message.to_owned())),
         Err(Refusal::Conn(error)) => return Err(error),
     };
-    let Some((stage1, uboot_len)) = pair.images else {
+    let Some((stage1, stage1_len, uboot_len)) = pair.images else {
         // No pair: the whole request was its first two fields.
         return handle(conn, state, pair.index, &pair.variant, None).await;
     };
@@ -146,6 +151,7 @@ where
     let outcome = {
         let mut sink = queue.sink();
         let mut source = intake.source();
+        let mut spl = PieceSource::new(&stage1, SPL_PIECE);
         let io = Io {
             intake: Some(&intake),
             outbox: None,
@@ -155,7 +161,15 @@ where
             Command::Bootstrap,
             &queue,
             io,
-            ops::bootstrap_from(&opened.device, &state.clock, &stage1, uboot_len, &mut source, &mut sink),
+            ops::bootstrap_sources(
+                &opened.device,
+                &state.clock,
+                stage1_len,
+                &mut spl,
+                uboot_len,
+                &mut source,
+                &mut sink,
+            ),
         )
         .await?
     };
@@ -261,7 +275,8 @@ fn finish<B, C, T>(
 struct Pair {
     index: u8,
     variant: Vec<u8>,
-    images: Option<(Vec<u8>, usize)>,
+    /// The stage-1 image in [`SPL_PIECE`] pieces and its length, and U-Boot's length.
+    images: Option<(Vec<Vec<u8>>, usize, usize)>,
 }
 
 impl Pair {
@@ -286,7 +301,7 @@ impl Pair {
             return Err(Refusal::Payload("the SPL override is larger than this daemon can hold"));
         }
         let spl_len = usize::try_from(spl_len).map_err(|_| Refusal::Payload("bad SPL override"))?;
-        let stage1 = fields.bytes(conn, spl_len, "bad SPL override").await?;
+        let stage1 = fields.pieces(conn, spl_len, SPL_PIECE, "bad SPL override").await?;
         let uboot_len = fields.be32(conn, "bad U-Boot override length").await?;
         if uboot_len == 0 {
             return Err(Refusal::Payload("bad U-Boot override"));
@@ -300,7 +315,7 @@ impl Pair {
         Ok(Self {
             index,
             variant,
-            images: Some((stage1, uboot_len)),
+            images: Some((stage1, spl_len, uboot_len)),
         })
     }
 }
@@ -1114,6 +1129,35 @@ mod tests {
         );
         assert_eq!(conn.drained(), 0, "the handler read the whole payload itself");
         assert_eq!(state.activity(), Activity::Idle);
+        Ok(())
+    }
+
+    /// **A T41's 33 KB SPL streams too**: held as it arrives in `SPL_PIECE` pieces and
+    /// sent from them, because a daemon without external RAM has no 33 KB block with its
+    /// network up. Before, it was held whole and then copied whole to be padded.
+    #[test]
+    fn a_streamed_bootstrap_sends_a_t41_sized_spl() -> TestResult {
+        let (spl, uboot) = (pattern(33_472), pattern(150_000));
+        let backend = FakeBackend::new(vec![FakeBackend::bootstrappable_bootrom_streaming(
+            spl.clone(),
+            uboot.clone(),
+        )]);
+        let mut state = daemon(backend, std::path::Path::new("/nonexistent-firmware-dir")).with_stream_above(64 * 1024);
+        block_on(seen(&mut state))?;
+        let mut conn = LoopbackConn::raw();
+        block_on(dispatch_streamed(
+            &mut conn,
+            &mut state,
+            Command::Bootstrap,
+            &pair(&spl, &uboot)?,
+        ))?;
+        assert_eq!(
+            conn.response(),
+            Some((Status::Ok, b"OK".to_vec())),
+            "{:?}",
+            conn.error_text()
+        );
+        assert_eq!(conn.drained(), 0, "the handler read the whole payload itself");
         Ok(())
     }
 

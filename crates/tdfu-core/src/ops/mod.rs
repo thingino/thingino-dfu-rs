@@ -43,7 +43,7 @@ mod reboot;
 mod verify;
 mod write;
 
-pub use bootstrap::{POST_STAGE1_SETTLE, bootstrap, bootstrap_from};
+pub use bootstrap::{POST_STAGE1_SETTLE, STAGE1_PIECE, bootstrap, bootstrap_from, bootstrap_sources};
 pub use detect::detect;
 pub use diag::diag;
 pub use dump_rom::{ROM_CHUNK, RomDigests, dump_rom, rom_digests};

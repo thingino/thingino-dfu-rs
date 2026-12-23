@@ -1234,7 +1234,8 @@ fn bootstrap_after(device: MockTransport, stage1: &[u8], uboot: &[u8]) -> MockTr
 }
 
 /// `uboot_piece` is how U-Boot reaches the bootrom: whole chunks, or pieces when it
-/// streams in with the request. The stage-1 image is always held whole.
+/// streams in with the request. The stage-1 image always goes in
+/// [`STAGE1_PIECE`](tdfu_core::ops::STAGE1_PIECE) pieces, padded as it streams.
 fn bootstrap_onto(
     mut device: MockTransport,
     configured: bool,
@@ -1250,7 +1251,7 @@ fn bootstrap_onto(
         &mut in_configuration,
         bootrom::SPL_LOAD_ADDR,
         &stage1,
-        bootrom::BULK_CHUNK,
+        tdfu_core::ops::STAGE1_PIECE,
     );
     device = device.expecting(
         vendor_word(bootrom::request::PROG_STAGE1, bootrom::SPL_ENTRY_ADDR),

@@ -79,13 +79,61 @@ impl Fields {
         if u64::try_from(len).map_or(true, |len| len > self.left) {
             return Err(Refusal::Payload(short));
         }
-        let mut field = vec![0_u8; len];
+        // A field too large for the heap is refused, not an abort of the whole daemon.
+        let mut field = Vec::new();
+        if field.try_reserve_exact(len).is_err() {
+            return Err(Refusal::Payload("not enough memory for this request"));
+        }
+        field.resize(len, 0);
         conn.payload(&mut field).await?;
         self.left -= len as u64;
         if self.keep {
             self.read.extend_from_slice(&field);
         }
         Ok(field)
+    }
+
+    /// The next `len` bytes in pieces of at most `piece` bytes each, or `short` if the
+    /// payload has fewer left: for a field a daemon without external RAM may have no
+    /// single block for, as a T41's 33 KB SPL.
+    ///
+    /// # Errors
+    /// As [`bytes`](Self::bytes), and a refusal when the pieces do not fit in the heap.
+    pub async fn pieces<W: Wire>(
+        &mut self,
+        conn: &mut W,
+        len: usize,
+        piece: usize,
+        short: &'static str,
+    ) -> Result<Vec<Vec<u8>>, Refusal> {
+        if u64::try_from(len).map_or(true, |len| len > self.left) || piece == 0 {
+            return Err(Refusal::Payload(short));
+        }
+        // Every piece is taken before a byte is read, so a refusal leaves the payload
+        // where the other refusals leave it.
+        let mut pieces = Vec::new();
+        if pieces.try_reserve_exact(len.div_ceil(piece)).is_err() {
+            return Err(Refusal::Payload("not enough memory for this request"));
+        }
+        let mut left = len;
+        while left > 0 {
+            let n = left.min(piece);
+            let mut part = Vec::new();
+            if part.try_reserve_exact(n).is_err() {
+                return Err(Refusal::Payload("not enough memory for this request"));
+            }
+            part.resize(n, 0);
+            pieces.push(part);
+            left -= n;
+        }
+        for part in &mut pieces {
+            conn.payload(part).await?;
+            self.left -= part.len() as u64;
+            if self.keep {
+                self.read.extend_from_slice(part);
+            }
+        }
+        Ok(pieces)
     }
 
     /// The next `N` bytes, or `short` if the payload has fewer left.
