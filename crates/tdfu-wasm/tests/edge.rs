@@ -350,7 +350,7 @@ fn the_level_gate_is_what_set_debug_moves_and_nothing_else() {
 fn variant_names_reaches_javascript_as_a_string_array() {
     // `remote.js` indexes this by a DISCOVER entry's variant byte.
     let names = tdfu_wasm::engine::variant_names();
-    assert_eq!(names.len(), 59);
+    assert_eq!(names.len(), 60);
     assert!(names.iter().all(|name| !name.is_empty()));
     let version = tdfu_wasm::engine::version();
     assert!(version.starts_with(tdfu_wasm::VERSION), "{version}");
