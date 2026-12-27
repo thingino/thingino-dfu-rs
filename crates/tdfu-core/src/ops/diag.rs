@@ -8,7 +8,7 @@ use crate::clock::Sleeper;
 use crate::detect::{decode, needs_t33_selector};
 use crate::dfu::descriptors::classify;
 use crate::error::{Error, Result};
-use crate::model::diag::EFUSE_OFFSET_T33_SELECTOR;
+use crate::model::diag::{CHIP_ID_LEN, EFUSE_OFFSET_T33_SELECTOR, chip_id_needs_controller};
 use crate::model::{Diag, SocRegs, Stage};
 
 /// `soc_id` is one 32-bit word.
@@ -57,6 +57,9 @@ impl Target {
 }
 
 /// Read the eFuse window and `soc_id` from a device in the bootrom.
+///
+/// A T10 or T20 also has its chip ID read through the eFuse controller: see
+/// [`read_chip_id`].
 ///
 /// **Two reads and zero code execution** (pin `op_diag_no_execution`): the C runs its
 /// detect stub here for the precise variant (`diag.c:140-146`), spending the mask ROM's
@@ -120,12 +123,12 @@ pub async fn diag<T: LocalUsbTransport, C: Sleeper>(dev: &T, clock: &C) -> Resul
     let magic = bootrom::get_cpu_info(dev).await.ok().and_then(clean_magic);
 
     bootrom::claim(dev).await?;
-    let outcome = read_soc_id_and_window(dev, clock).await;
+    let outcome = read_all(dev, clock).await;
     let released = bootrom::release(dev).await;
 
     // The read's failure is the interesting one; a release that also failed after it
     // tells the operator nothing they can act on.
-    let (soc_id, window) = match outcome {
+    let (soc_id, window, chip_id) = match outcome {
         Ok(read) => {
             released?;
             read
@@ -133,7 +136,11 @@ pub async fn diag<T: LocalUsbTransport, C: Sleeper>(dev: &T, clock: &C) -> Resul
         Err(error) => return Err(error),
     };
 
-    Ok(assemble(soc_id, window, magic))
+    let report = assemble(soc_id, window, magic);
+    Ok(match chip_id {
+        Some(chip_id) => report.with_chip_id(chip_id),
+        None => report,
+    })
 }
 
 /// Refuse a device that is not in the bootrom, before anything reaches the bus.
@@ -168,7 +175,76 @@ pub(super) fn not_a_bootrom<T: LocalUsbTransport>(dev: &T, reads: &str, rerun: &
     }
 }
 
-/// The two reads, with the claim already in force.
+/// Everything read from the device, with the claim already in force.
+async fn read_all<T: LocalUsbTransport, C: Sleeper>(
+    dev: &T,
+    clock: &C,
+) -> Result<(u32, Vec<u8>, Option<[u8; CHIP_ID_LEN]>)> {
+    let (soc_id, window) = read_soc_id_and_window(dev, clock).await?;
+    let chip_id = if chip_id_needs_controller(SocRegs::new(soc_id, 0, 0).family()) {
+        read_chip_id(dev, clock)
+            .await
+            .map_err(|error| while_reading("the chip ID", addr::EFUSE_CONTROLLER, error))?
+    } else {
+        None
+    };
+    Ok((soc_id, window, chip_id))
+}
+
+/// `EFUCFG` for a read: the longest read timing, which suits any bus clock.
+const EFUCFG_READ: u32 = 0x00F0_0000;
+
+/// How often the done bit is polled. One USB round trip already outlasts a fuse read.
+const EFUSE_DONE_POLLS: usize = 20;
+
+/// The `EFUCTRL` word that reads one fuse byte.
+///
+/// The same register programs fuses, through bits 1 (`WR_EN`) and 15 (`PG_EN`). This is
+/// the only value `--diag` ever writes there, and neither bit can be set in it.
+const fn efuse_read_command(byte: u32) -> u32 {
+    ((byte & 0x3F) << 21) | 1
+}
+
+/// Read the chip ID one byte at a time through the eFuse controller, as the vendor's
+/// `jz_efuse_v13.c` does. `None` if the controller never reports a read done.
+async fn read_chip_id<T: LocalUsbTransport, C: Sleeper>(dev: &T, clock: &C) -> Result<Option<[u8; CHIP_ID_LEN]>> {
+    const CONTROL: Kseg1 = addr::EFUSE_CONTROLLER;
+    const TIMING: Kseg1 = Kseg1::from_phys(CONTROL.get() + 0x4);
+    const STATUS: Kseg1 = Kseg1::from_phys(CONTROL.get() + 0x8);
+    const DATA: Kseg1 = Kseg1::from_phys(CONTROL.get() + 0xC);
+    const GATED: u32 = 1 << 1;
+
+    let gate = bootrom::read_register(dev, clock, addr::EFUSE_GATE).await?;
+    if gate & GATED != 0 {
+        bootrom::write_register(dev, clock, addr::EFUSE_GATE, gate & !GATED).await?;
+    }
+    let timing = bootrom::read_register(dev, clock, TIMING).await?;
+    bootrom::write_register(dev, clock, TIMING, EFUCFG_READ).await?;
+
+    let mut chip_id = Some([0_u8; CHIP_ID_LEN]);
+    'bytes: for (byte, slot) in (0_u32..).zip(chip_id.iter_mut().flatten()) {
+        bootrom::write_register(dev, clock, STATUS, 0).await?;
+        bootrom::write_register(dev, clock, CONTROL, efuse_read_command(byte)).await?;
+        for _ in 0..EFUSE_DONE_POLLS {
+            if bootrom::read_register(dev, clock, STATUS).await? & 1 != 0 {
+                let [low, ..] = bootrom::read_register(dev, clock, DATA).await?.to_le_bytes();
+                *slot = low;
+                continue 'bytes;
+            }
+        }
+        chip_id = None;
+        break;
+    }
+
+    bootrom::write_register(dev, clock, STATUS, 0).await?;
+    bootrom::write_register(dev, clock, TIMING, timing).await?;
+    if gate & GATED != 0 {
+        bootrom::write_register(dev, clock, addr::EFUSE_GATE, gate).await?;
+    }
+    Ok(chip_id)
+}
+
+/// `soc_id` and the window.
 ///
 /// `soc_id` first and the window second, as `diag.c:124` and `:127` do. The order is not
 /// load-bearing, but keeping it means a wire capture of this operation and of the C's
@@ -266,7 +342,12 @@ fn clean_magic(raw: [u8; 8]) -> Option<String> {
 /// laundering it through `Protocol` made it so. `Invalid` keeps the class and carries the
 /// context, and an argument a caller cannot fix by trying again is exactly what it names.
 fn read_failed(target: Target, source: Error) -> Error {
-    let doing = format!("reading {} at {}", target.name(), target.addr());
+    while_reading(target.name(), target.addr(), source)
+}
+
+/// Attach what was being read, and where, to a failure.
+fn while_reading(name: &str, addr: Kseg1, source: Error) -> Error {
+    let doing = format!("reading {name} at {addr}");
     match source {
         Error::Usb(usb) => Error::UsbWhile { doing, source: usb },
         // `read_memory` can also fail its own way; those already carry their class and
@@ -422,7 +503,8 @@ mod tests {
         assert_eq!(report.detection.variant(), Some(Variant::T20x));
         assert_eq!(report.regs.subsoctype1, 0x2222_0000, "window +0x38 is subsoctype1");
         assert_eq!(report.regs.subsoctype2, 0x0000_0000, "window +0x50 is subsoctype2");
-        assert_eq!(report.serial_words(), vec![0, 0, 0, 0]);
+        assert_eq!(report.serial(), None, "a T20 hides its chip ID from the window");
+        assert_eq!(report.unit_word(), Some(857_018_248));
 
         // XBurst1 secure: security word at +0x10, flags = bits 23:16 (`diag.c:157-166`).
         let report = assemble(t32lq.soc_id, t32lq.window.clone(), t32lq.magic.clone());
@@ -435,10 +517,7 @@ mod tests {
         assert!(!secure.enabled());
         assert_eq!(secure.rsa_exponent(), 65537);
         assert_eq!(secure.provisioned_key_hash(), None);
-        assert_eq!(
-            report.serial_words(),
-            vec![1_918_641_430, 2_499_674_753, 303_038_592, 0]
-        );
+        assert_eq!(report.serial_words(), vec![1_918_641_430, 2_499_674_753, 303_038_592]);
 
         // XBurst2: security word at +0x24, flags = ((w >> 8) | w) & 0xFF
         // (`diag.c:167-180`).
@@ -451,10 +530,7 @@ mod tests {
         assert_eq!(secure.flags, 0x00, "((0x01010000 >> 8) | 0x01010000) & 0xFF");
         assert!(!secure.enabled());
         assert_eq!(secure.provisioned_key_hash(), None);
-        assert_eq!(
-            report.serial_words(),
-            vec![2_134_257_460, 285_933_568, 37_781_683, 2_134_257_460]
-        );
+        assert_eq!(report.serial_words(), vec![2_134_257_460, 285_933_568, 37_781_683]);
 
         // And the magic really is generic: two different layouts, one string.
         assert_eq!(t32lq.magic.as_deref(), Some("T31V"));
@@ -536,12 +612,16 @@ mod tests {
                 assert!(ours.contains(&format!("bootrom {magic:?}")), "{ours}\nlost the magic");
             }
 
-            // The serial, both as words and as bytes.
+            // The serial, both as words and as bytes: the C's first three words, when the
+            // chip has them. The fourth is not serial and stays in the dump.
             if let Some(their_serial) = theirs.lines().find_map(|line| line.strip_prefix("Serial/UID:")) {
                 let (words, hex) = their_serial.split_once("  (").ok_or("no serial hex")?;
-                let hex = hex.trim_end_matches(')');
+                let hex = hex.get(..24).ok_or("short serial hex")?;
+                if hex.bytes().all(|digit| digit == b'0') {
+                    continue;
+                }
                 assert!(ours.contains(hex), "{ours}\nlost the serial bytes {hex}");
-                for word in words.split_whitespace() {
+                for word in words.split_whitespace().take(3) {
                     assert!(ours.contains(word), "{ours}\nlost the serial word {word}");
                 }
             }
@@ -588,7 +668,8 @@ mod tests {
             "=== thingino-dfu diagnostics ===\n\
              SoC:          t20x (T20X), bootrom \"T20V\", soc_id 0x12000002\n\
              Grade regs:   subsoctype1 0x22220000 (+0x38), subsoctype2 0x00000000 (+0x50)\n\
-             Serial/UID:   0 0 0 0  (00000000000000000000000000000000)\n\
+             Serial/UID:   (not read: the eFuse controller did not answer)\n\
+             Unit word:    857018248  (0x33150F88 at +0x3C)\n\
              Secure boot:  not present  (XBurst1 legacy layout: no secure-boot fuses on this SoC family)\n"
         );
         assert!(
@@ -603,7 +684,7 @@ mod tests {
             "=== thingino-dfu diagnostics ===\n\
              SoC:          t32lq (T32LQ), bootrom \"T31V\", soc_id 0x10032004\n\
              Grade regs:   subsoctype1 0x99991111 (+0x38), subsoctype2 0x00000000 (+0x50)\n\
-             Serial/UID:   1918641430 2499674753 303038592 0  (16255c728102fe948000101200000000)\n\
+             Serial/UID:   1918641430 2499674753 303038592  (16255c728102fe9480001012)\n\
              Secure boot:  disabled  (XBurst1 secure layout, security register 0x21000000 at +0x10)\n  \
              USB boot:        allowed\n  \
              Extra restrict:  none\n  \
@@ -622,7 +703,7 @@ mod tests {
             "=== thingino-dfu diagnostics ===\n\
              SoC:          t40xp (T40XP), bootrom \"T31V\", soc_id 0x10040003\n\
              Grade regs:   subsoctype1 0x00000000 (+0x38), subsoctype2 0x77772222 (+0x50)\n\
-             Serial/UID:   2134257460 285933568 37781683 2134257460  (342f367f00000b11b3804002342f367f)\n\
+             Serial/UID:   2134257460 285933568 37781683  (342f367f00000b11b3804002)\n\
              Secure boot:  disabled  (XBurst2 layout, security register 0x01010000 at +0x24)\n  \
              USB boot:        allowed\n  \
              SD/MMC boot:     allowed\n  \
@@ -986,6 +1067,104 @@ mod tests {
         Ok(())
     }
 
+    /// One register write: the two selects, then the word on bulk OUT.
+    fn one_write(mock: MockTransport, address: u32, value: u32) -> MockTransport {
+        mock.expecting(vendor_out(request::SET_DATA_ADDR, address), Reply::Done)
+            .expecting(vendor_out(request::SET_DATA_LEN, 4), Reply::Done)
+            .expecting(
+                Call::BulkOut {
+                    data: value.to_le_bytes().to_vec(),
+                },
+                Reply::Done,
+            )
+    }
+
+    /// A T20 up to the point where the controller has been set up.
+    fn t20_with_controller(capture: &Capture, gate: u32) -> MockTransport {
+        let mut mock = MockTransport::new(bootrom_descriptors())
+            .configured(1)
+            .expecting(cpu_info_query(), Reply::Data(b"T20V\0\0\0\0".to_vec()))
+            .expecting(Call::ClaimInterface(bootrom_interface()), Reply::Done);
+        mock = one_read(mock, addr::SOC_ID.get(), capture.soc_id.to_le_bytes().to_vec());
+        mock = one_read(mock, addr::EFUSE_WINDOW.get(), capture.window.clone());
+        mock = one_read(mock, 0xB000_00B8, gate.to_le_bytes().to_vec());
+        if gate & 2 != 0 {
+            mock = one_write(mock, 0xB000_00B8, gate & !2);
+        }
+        mock = one_read(mock, 0xB354_0004, vec![0x44, 0x33, 0x22, 0x11]);
+        one_write(mock, 0xB354_0004, 0x00F0_0000)
+    }
+
+    /// What puts the controller back, and the release.
+    fn restored(mock: MockTransport, gate: u32) -> MockTransport {
+        let mock = one_write(mock, 0xB354_0008, 0);
+        let mut mock = one_write(mock, 0xB354_0004, 0x1122_3344);
+        if gate & 2 != 0 {
+            mock = one_write(mock, 0xB000_00B8, gate);
+        }
+        mock.expecting(Call::ReleaseInterface(0), Reply::Done)
+    }
+
+    /// A T20's chip ID comes from the controller, register for register, and what was
+    /// changed to read it is put back. The ID is the bench Wyze V2's.
+    #[test]
+    fn op_diag_reads_a_t20_chip_id_through_the_controller() -> TestResult {
+        let id = [0x1b, 0x2c, 0xfe, 0x9e, 0x0b, 0xc3, 0x8f, 0x5f, 0xef, 0x05, 0x36, 0x0a];
+        let capture = parse(CAPTURE_T20X).ok_or("the T20X capture did not parse")?;
+        for gate in [0, 0xFFFF_FFFF] {
+            let mut mock = t20_with_controller(&capture, gate);
+            for (index, byte) in (0_u32..).zip(id) {
+                mock = one_write(mock, 0xB354_0008, 0);
+                mock = one_write(mock, 0xB354_0000, (index << 21) | 1);
+                if index == 3 {
+                    mock = one_read(mock, 0xB354_0008, vec![0, 0, 0, 0]);
+                }
+                mock = one_read(mock, 0xB354_0008, vec![1, 0, 0, 0]);
+                mock = one_read(mock, 0xB354_000C, vec![byte, 0xAA, 0, 0]);
+            }
+            let mock = restored(mock, gate);
+            let report = block_on(diag(&mock, &RecordingClock::new()))?;
+            mock.verify()?;
+            assert_eq!(report.serial(), Some(id.as_slice()));
+            let text = report.to_string();
+            assert!(
+                text.contains(
+                    "Serial/UID:   2667457563 1603257099 171312623  (1b2cfe9e0bc38f5fef05360a)\n\
+                     Unit word:    857018248  (0x33150F88 at +0x3C)\n"
+                ),
+                "{text}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A controller that never finishes costs the serial, not the report.
+    #[test]
+    fn op_diag_survives_a_controller_that_never_finishes() -> TestResult {
+        let capture = parse(CAPTURE_T20X).ok_or("the T20X capture did not parse")?;
+        let mut mock = t20_with_controller(&capture, 0);
+        mock = one_write(mock, 0xB354_0008, 0);
+        mock = one_write(mock, 0xB354_0000, 1);
+        for _ in 0..super::EFUSE_DONE_POLLS {
+            mock = one_read(mock, 0xB354_0008, vec![0, 0, 0, 0]);
+        }
+        let mock = restored(mock, 0);
+        let report = block_on(diag(&mock, &RecordingClock::new()))?;
+        mock.verify()?;
+        assert_eq!(report.chip_id, None);
+        assert!(report.to_string().contains("(not read: "), "{report}");
+        Ok(())
+    }
+
+    /// Whatever byte is asked for, the command cannot program a fuse.
+    #[test]
+    fn op_diag_the_efuse_command_can_only_read() {
+        for byte in 0..=u32::from(u16::MAX) {
+            let command = super::efuse_read_command(byte);
+            assert_eq!(command & !(0x3F << 21), 1, "{byte:#X}: {command:#010X}");
+        }
+    }
+
     /// **The stage gate, and it costs the bus nothing.**
     ///
     /// The C refuses a non-bootrom before it opens anything (`diag.c:89-93`); this
@@ -1166,7 +1345,7 @@ mod tests {
     /// hint and nothing decides on it.
     #[test]
     fn op_diag_survives_a_refused_cpu_info() -> TestResult {
-        let capture = parse(CAPTURE_T20X).ok_or("the T20X capture did not parse")?;
+        let capture = parse(CAPTURE_T32LQ).ok_or("the T32LQ capture did not parse")?;
         let refusal = UsbError::new(
             UsbErrorKind::Stall,
             Pipe::Control {
@@ -1190,7 +1369,7 @@ mod tests {
         let clock = RecordingClock::new();
         let report = block_on(diag(&mock, &clock))?;
         assert_eq!(report.magic, None);
-        assert_eq!(report.detection.variant(), Some(Variant::T20x));
+        assert_eq!(report.detection.variant(), Some(Variant::T32lq));
         assert!(!report.to_string().contains("bootrom"), "{report}");
         mock.verify()?;
         Ok(())
@@ -1280,19 +1459,42 @@ mod tests {
             assert_eq!(dumped, len.div_ceil(16), "{len}: wrong number of dump lines");
         }
 
-        // The serial's length boundary, both sides. `cargo-mutants` turned `< 4` into
-        // `== 4` and into `<= 4` and nothing here noticed: a four-byte window is the
-        // shortest one that *has* a word to print, and the only length the three answer
-        // differently for.
+        // The serial's length boundary, both sides.
         let regs = crate::model::SocRegs::new(0x1004_0003, 0, 0);
         let detection = Detection::Unknown { regs };
         let nothing = Diag::new(regs, Vec::new(), None, detection.clone()).to_string();
         assert!(
-            nothing.contains("Serial/UID:   (the window is 0 bytes; the serial needs 16)"),
+            nothing.contains("Serial/UID:   (the window is 0 bytes; the serial needs 12)"),
             "{nothing}"
         );
-        let one_word = Diag::new(regs, vec![0x11, 0x22, 0x33, 0x44], None, detection).to_string();
-        assert!(one_word.contains("Serial/UID:   1144201745  (11223344)"), "{one_word}");
+        let short = Diag::new(regs, vec![0x11; 11], None, detection.clone()).to_string();
+        assert!(
+            short.contains("(the window is 11 bytes; the serial needs 12)"),
+            "{short}"
+        );
+        let exact = Diag::new(regs, vec![0x11; 12], None, detection.clone()).to_string();
+        assert!(
+            exact.contains("Serial/UID:   286331153 286331153 286331153  (111111111111111111111111)\n"),
+            "{exact}"
+        );
+        // A blank ID is only reported as such when it was really read, which on a T20
+        // takes the controller; and the unit word is an XBurst1 thing.
+        let mut window = vec![0_u8; EFUSE_WINDOW_LEN];
+        let blank = Diag::new(regs, window.clone(), None, detection.clone()).to_string();
+        assert!(blank.contains("Serial/UID:   not programmed\n"), "{blank}");
+        if let Some(slot) = window.get_mut(0x3C) {
+            *slot = 0x01;
+        }
+        assert_eq!(
+            Diag::new(regs, window.clone(), None, detection.clone()).unit_word(),
+            None
+        );
+        let t20 = Diag::new(crate::model::SocRegs::new(0x1200_0002, 0, 0), window, None, detection);
+        assert_eq!(t20.unit_word(), Some(1));
+        assert!(t20.to_string().contains("(not read: "), "{t20}");
+        let t20 = t20.with_chip_id([0; 12]);
+        assert!(t20.to_string().contains("Serial/UID:   not programmed\n"), "{t20}");
+        assert_eq!(t20.with_chip_id([1; 12]).serial_words(), vec![0x0101_0101; 3]);
         // And the flag helpers are total over every byte.
         for flags in 0..=u8::MAX {
             let secure = SecureBoot::decode(EfuseLayout::Xb1Secure, &{

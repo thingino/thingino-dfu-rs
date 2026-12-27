@@ -34,7 +34,7 @@ mod fixtures;
 mod transfer;
 mod vendor;
 
-pub use transfer::{load_from, load_to_memory, read_memory};
+pub use transfer::{load_from, load_to_memory, read_memory, read_register, write_register};
 pub use vendor::{flush_cache, get_cpu_info, prog_stage1, prog_stage2, set_data_addr, set_data_len};
 
 use core::time::Duration;
@@ -62,6 +62,10 @@ pub mod request {
 /// `GET_CPU_INFO` is **not** settled: `device.c` settles on neither its direct nor its
 /// claim-fallback path.
 pub const SETTLE_AFTER_VENDOR_REQUEST: Duration = Duration::from_millis(100);
+
+/// The settle for a single register access, where the full one would add seconds to a
+/// sequence of them.
+pub const SETTLE_REGISTER_ACCESS: Duration = Duration::from_millis(3);
 
 /// The backoff between vendor-request attempts: five attempts, four sleeps.
 ///

@@ -8,9 +8,11 @@ use crate::error::{Error, Result};
 use crate::progress::{Phase, Progress, ProgressSink};
 use crate::stream::AsyncSource;
 
+use super::vendor::select_register;
 use super::{
     BULK_CHUNK, CHUNK_ATTEMPTS, CHUNK_RETRY_DELAY, INTER_CHUNK_DELAY, INTER_CHUNK_DELAY_THRESHOLD, READ_MEMORY_TIMEOUT,
-    SPL_LOAD_ADDR, UBOOT_ADDR, as_u64, bulk_timeout, claim, release, set_data_addr, set_data_len,
+    SETTLE_REGISTER_ACCESS, SPL_LOAD_ADDR, UBOOT_ADDR, as_u64, bulk_timeout, claim, release, set_data_addr,
+    set_data_len,
 };
 
 /// Read `len` bytes from `addr` — `SET_DATA_ADDR`, `SET_DATA_LEN`, bulk IN, 2000 ms,
@@ -54,6 +56,46 @@ pub async fn read_memory<T: LocalUsbTransport, C: Sleeper>(
             Err(err.into())
         }
     }
+}
+
+/// Read one 32-bit register. The interface must already be claimed.
+///
+/// # Errors
+/// [`Error::Usb`](crate::Error::Usb) on transfer failure, including a short read.
+pub async fn read_register<T: LocalUsbTransport, C: Sleeper>(dev: &T, clock: &C, addr: Kseg1) -> Result<u32> {
+    select_register(dev, clock, addr).await?;
+    let data = match dev.bulk_in(4, READ_MEMORY_TIMEOUT).await {
+        Ok(data) => data,
+        Err(err) => {
+            clear_halt_if_stalled(dev, endpoint::BOOTROM_IN, &err).await;
+            return Err(err.into());
+        }
+    };
+    <[u8; 4]>::try_from(data.as_slice())
+        .map(u32::from_le_bytes)
+        .map_err(|_| Error::Protocol(format!("reading {addr} returned {} bytes, not 4", data.len())))
+}
+
+/// Write one 32-bit register. The interface must already be claimed.
+///
+/// Never retried: a register write is not idempotent in general.
+///
+/// # Errors
+/// [`Error::Usb`](crate::Error::Usb) on transfer failure, [`Error::Protocol`] on a
+/// partial write.
+pub async fn write_register<T: LocalUsbTransport, C: Sleeper>(
+    dev: &T,
+    clock: &C,
+    addr: Kseg1,
+    value: u32,
+) -> Result<()> {
+    select_register(dev, clock, addr).await?;
+    let written = bulk_out_chunk(dev, &value.to_le_bytes()).await?;
+    if written != 4 {
+        return Err(Error::Protocol(format!("writing {addr} moved {written} bytes, not 4")));
+    }
+    clock.sleep(SETTLE_REGISTER_ACCESS).await;
+    Ok(())
 }
 
 /// Stage `data` at `addr` over bulk OUT: chunked at [`BULK_CHUNK`], with per-chunk

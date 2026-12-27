@@ -53,9 +53,23 @@ use crate::addr::{
 /// either constant moves.
 pub use crate::addr::EFUSE_OFFSET_T33_SELECTOR;
 
-/// The chip serial / UID: the first 16 bytes of the window, on every family
-/// (`diag.c:152-155`).
-pub const SERIAL_LEN: usize = 16;
+/// The chip ID: three words at the start of the window, as the vendor's
+/// `SU_Base_GetDevID` reads it. The fourth word is not part of it: a customer-set user
+/// ID on XBurst1, a second copy of the first word on XBurst2.
+pub const CHIP_ID_LEN: usize = 12;
+
+/// Where XBurst1 parts carry a second per-unit word.
+const UNIT_WORD_OFFSET: usize = 0x3C;
+
+/// Is the chip ID missing from this family's window?
+///
+/// A T20's window reads zero there while the fuses hold an ID, which only the eFuse
+/// controller returns (bench, Wyze V2). The T10 shares the vendor's driver and its only
+/// bench unit is blank both ways, so it is read the same way.
+#[must_use]
+pub const fn chip_id_needs_controller(family: Option<Family>) -> bool {
+    matches!(family, Some(Family::T10 | Family::T20))
+}
 
 /// The RSA public-key hash length, both layouts (`diag.c:165, 178-179`).
 pub const KEY_HASH_LEN: usize = 32;
@@ -306,6 +320,9 @@ pub struct Diag {
     /// (`diag.c:140-146`): it re-runs its detect stub purely to turn "T40/T41" into
     /// "t40xp". Here the same answer falls out of the window that was already read.
     pub detection: Detection,
+    /// The chip ID as the eFuse controller returned it, for the families
+    /// [`chip_id_needs_controller`] names.
+    pub chip_id: Option<[u8; CHIP_ID_LEN]>,
 }
 
 impl Diag {
@@ -317,6 +334,7 @@ impl Diag {
             window,
             magic,
             detection,
+            chip_id: None,
         }
     }
 
@@ -336,21 +354,37 @@ impl Diag {
         EfuseLayout::of(self.regs.family())
     }
 
-    /// The chip serial / UID: the first [`SERIAL_LEN`] bytes, present on every family
-    /// even where the bootrom itself does not read it (`diag.c:152-155`).
-    ///
-    /// Short when the window is — the report says so rather than this panicking on a
-    /// truncated read.
+    /// Attach the chip ID read through the eFuse controller.
     #[must_use]
-    pub fn serial(&self) -> &[u8] {
-        let end = SERIAL_LEN.min(self.window.len());
-        self.window.get(..end).unwrap_or_default()
+    pub fn with_chip_id(mut self, chip_id: [u8; CHIP_ID_LEN]) -> Self {
+        self.chip_id = Some(chip_id);
+        self
+    }
+
+    /// The chip serial / UID, or `None` when it is blank or the window is too short.
+    #[must_use]
+    pub fn serial(&self) -> Option<&[u8]> {
+        self.chip_id
+            .as_ref()
+            .map_or_else(|| self.window.get(..CHIP_ID_LEN), |id| Some(id.as_slice()))
+            .filter(|bytes| bytes.iter().any(|&byte| byte != 0))
+    }
+
+    /// The second per-unit word XBurst1 parts carry, or `None` when it is blank.
+    /// thingino derives a camera's MAC address from it.
+    #[must_use]
+    pub fn unit_word(&self) -> Option<u32> {
+        matches!(self.layout(), EfuseLayout::Xb1Legacy | EfuseLayout::Xb1Secure)
+            .then(|| le32(&self.window, UNIT_WORD_OFFSET))
+            .flatten()
+            .filter(|&word| word != 0)
     }
 
     /// The serial as the little-endian 32-bit words the bootrom stores it in.
     #[must_use]
     pub fn serial_words(&self) -> Vec<u32> {
         self.serial()
+            .unwrap_or_default()
             .chunks_exact(4)
             .filter_map(|word| <[u8; 4]>::try_from(word).ok())
             .map(u32::from_le_bytes)
@@ -444,7 +478,8 @@ impl fmt::Display for Diag {
     ///   silently falls back to a family label.
     /// * "No secure-boot fuses on this family" and "no layout known for this chip" are
     ///   different sentences (see [`EfuseLayout::Unknown`]).
-    /// * The serial's words lose the C's leading space, an artifact of a `" %u"` join.
+    /// * The serial's words lose the C's leading space, an artifact of a `" %u"` join,
+    ///   and the fourth word, which is not serial.
     ///
     /// There is **no trailing newline**: `println!("{diag}")` is the intended call, and
     /// a wire payload that wants one appends it. The C's own surfaces already disagree
@@ -525,27 +560,35 @@ impl Diag {
 
     /// `Serial/UID:` — the little-endian words, then the raw bytes.
     fn write_serial_line(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let serial = self.serial();
-        if serial.len() < 4 {
-            return writeln!(
-                f,
-                "{:<LABEL$}(the window is {} bytes; the serial needs {SERIAL_LEN})",
-                "Serial/UID:",
-                self.window.len()
-            );
-        }
         write!(f, "{:<LABEL$}", "Serial/UID:")?;
-        for (index, word) in self.serial_words().into_iter().enumerate() {
-            if index > 0 {
-                f.write_str(" ")?;
+        if let Some(serial) = self.serial() {
+            for word in self.serial_words() {
+                write!(f, "{word} ")?;
             }
-            write!(f, "{word}")?;
+            f.write_str(" (")?;
+            for byte in serial {
+                write!(f, "{byte:02x}")?;
+            }
+            writeln!(f, ")")?;
+        } else if self.window.len() < CHIP_ID_LEN {
+            writeln!(
+                f,
+                "(the window is {} bytes; the serial needs {CHIP_ID_LEN})",
+                self.window.len()
+            )?;
+        } else if self.chip_id.is_none() && chip_id_needs_controller(self.regs.family()) {
+            writeln!(f, "(not read: the eFuse controller did not answer)")?;
+        } else {
+            writeln!(f, "not programmed")?;
         }
-        f.write_str("  (")?;
-        for byte in serial {
-            write!(f, "{byte:02x}")?;
+        if let Some(word) = self.unit_word() {
+            writeln!(
+                f,
+                "{:<LABEL$}{word}  ({word:#010X} at +{UNIT_WORD_OFFSET:#04X})",
+                "Unit word:"
+            )?;
         }
-        writeln!(f, ")")
+        Ok(())
     }
 
     /// `Secure boot:` and its five sub-lines, or the one line that says why there are
@@ -687,7 +730,8 @@ impl Diag {
 const _: () = assert!(EFUSE_OFFSET_SUBSOCTYPE1 == 0x38 && SUBSOCTYPE1.get() - EFUSE_WINDOW.get() == 0x38);
 const _: () = assert!(EFUSE_OFFSET_SUBSOCTYPE2 == 0x50 && SUBSOCTYPE2.get() - EFUSE_WINDOW.get() == 0x50);
 // And every field the layouts name fits the window this crate reads.
-const _: () = assert!(SERIAL_LEN <= EFUSE_WINDOW_LEN);
+const _: () = assert!(CHIP_ID_LEN <= EFUSE_WINDOW_LEN);
+const _: () = assert!(UNIT_WORD_OFFSET + 4 <= EFUSE_WINDOW_LEN);
 const _: () = assert!(EFUSE_OFFSET_SUBSOCTYPE2 + 4 <= EFUSE_WINDOW_LEN);
 const _: () = assert!(XB1_SECURITY_OFFSET + 4 <= EFUSE_WINDOW_LEN);
 const _: () = assert!(XB1_KEY_HASH_OFFSET + KEY_HASH_LEN <= EFUSE_WINDOW_LEN);

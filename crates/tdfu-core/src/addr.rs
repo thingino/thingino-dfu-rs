@@ -115,6 +115,12 @@ pub const T33_SELECTOR: Kseg1 = Kseg1::from_phys(0x1354_021C);
 /// execution at all**.
 pub const EFUSE_WINDOW: Kseg1 = Kseg1::from_phys(0x1354_0200);
 
+/// The eFuse controller: control, timing, status and data registers, in that order.
+pub const EFUSE_CONTROLLER: Kseg1 = Kseg1::from_phys(0x1354_0000);
+
+/// The CPM register whose bit 1 gates the T10's eFuse controller.
+pub const EFUSE_GATE: Kseg1 = Kseg1::from_phys(0x1000_00B8);
+
 /// How much of the eFuse window `--diag` reads.
 ///
 /// 256 bytes covers every layout: the serial at `+0x00`, the XBurst1
@@ -145,6 +151,7 @@ const _: () = assert!(is_kseg1(SUBSOCTYPE1.get()) && SUBSOCTYPE1.get() == 0xB354
 const _: () = assert!(is_kseg1(SUBSOCTYPE2.get()) && SUBSOCTYPE2.get() == 0xB354_0250);
 const _: () = assert!(is_kseg1(T33_SELECTOR.get()) && T33_SELECTOR.get() == 0xB354_021C);
 const _: () = assert!(is_kseg1(BOOTROM.get()) && BOOTROM.get() == 0xBFC0_0000);
+const _: () = assert!(EFUSE_CONTROLLER.get() == 0xB354_0000 && EFUSE_GATE.get() == 0xB000_00B8);
 const _: () = assert!(is_kseg1(EFUSE_WINDOW.get()) && EFUSE_WINDOW.get() == 0xB354_0200);
 // A physical address must never pass the guard.
 const _: () = assert!(!is_kseg1(0x1300_002C));

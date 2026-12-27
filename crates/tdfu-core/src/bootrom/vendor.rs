@@ -2,11 +2,13 @@
 
 use tdfu_usb::{ControlIn, ControlOut, ControlType, LocalUsbTransport, Recipient};
 
+use crate::addr::Kseg1;
 use crate::clock::Sleeper;
 use crate::error::{Error, Result};
 
 use super::{
-    CONTROL_TIMEOUT, SETTLE_AFTER_VENDOR_REQUEST, VENDOR_ATTEMPTS, VENDOR_RETRY_BACKOFF, claim, release, request,
+    CONTROL_TIMEOUT, SETTLE_AFTER_VENDOR_REQUEST, SETTLE_REGISTER_ACCESS, VENDOR_ATTEMPTS, VENDOR_RETRY_BACKOFF, claim,
+    release, request,
 };
 
 /// How many bytes `GET_CPU_INFO` answers with (`device.c:28`, `device.c:56`).
@@ -159,6 +161,16 @@ pub async fn set_data_addr<T: LocalUsbTransport, C: Sleeper>(dev: &T, clock: &C,
 pub async fn set_data_len<T: LocalUsbTransport, C: Sleeper>(dev: &T, clock: &C, len: u32) -> Result<()> {
     let (value, index) = split(len);
     vendor_out_settled(dev, clock, request::SET_DATA_LEN, value, index).await
+}
+
+/// Point the bootrom at one 32-bit register, for the bulk transfer that follows.
+pub(super) async fn select_register<T: LocalUsbTransport, C: Sleeper>(dev: &T, clock: &C, addr: Kseg1) -> Result<()> {
+    for (request, word) in [(request::SET_DATA_ADDR, addr.get()), (request::SET_DATA_LEN, 4)] {
+        let (value, index) = split(word);
+        vendor_out(dev, clock, request, value, index).await?;
+        clock.sleep(SETTLE_REGISTER_ACCESS).await;
+    }
+    Ok(())
 }
 
 /// `FLUSH_CACHE`.
