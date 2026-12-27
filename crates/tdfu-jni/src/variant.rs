@@ -3,13 +3,13 @@
 //! Two different spaces meet here, and keeping them apart is the whole point:
 //!
 //! * **The wire ordinal** the dfu-remote daemon sends in a discovery entry is a
-//!   `tdfu_variant_t`, i.e. [`tdfu_proto::WireVariant`] (the frozen 59-entry table), *not*
+//!   `tdfu_variant_t`, i.e. [`tdfu_proto::WireVariant`] (the frozen 60-entry table), *not*
 //!   [`tdfu_core::model::Variant`] (the 34 loader directories). `nativeVariantToString`
 //!   renders that ordinal, so it goes through [`variant_to_string`].
 //! * **The bundled-asset directory** a bootstrap reads its loader from. The app ships the
 //!   *whole* loader tree as assets under `firmware/dfu/<loader_dir>/` (its Gradle build
 //!   copies `libtdfu-android-<ver>.tar.gz`'s `firmware/` in verbatim, and that tarball is
-//!   `cp -r firmware`, the same 34 directories the CLI and daemon fetch). So the asset
+//!   `cp -r firmware`, the same 35 directories the CLI and daemon fetch). So the asset
 //!   directory for a variant is exactly [`Variant::loader_dir`](tdfu_core::model::Variant::loader_dir).
 
 use tdfu_core::model::Variant;
@@ -67,20 +67,21 @@ mod tests {
     /// The wire ordinals the app actually shows, spelled the way the C spelled them.
     #[test]
     fn variant_to_string_matches_the_wire_table() {
-        // A representative spread of the frozen 59-entry table.
+        // A representative spread of the frozen 60-entry table.
         assert_eq!(variant_to_string(6), "t31x");
         assert_eq!(variant_to_string(24), "t41nq");
         assert_eq!(variant_to_string(38), "t23n");
         assert_eq!(variant_to_string(20), "t40xp");
         assert_eq!(variant_to_string(8), "t31a");
         assert_eq!(variant_to_string(58), "a1n");
+        assert_eq!(variant_to_string(59), "t20z");
     }
 
     /// Out-of-range and the `0xFF` unknown marker both render `unknown`, never a silent
     /// `t31x`, which is what the Kotlin doc on `nativeVariantToString` promises.
     #[test]
     fn variant_to_string_is_total_and_never_defaults_to_t31x() {
-        for ordinal in [-1, 59, 60, 255, 256, 1000, i32::MAX, i32::MIN] {
+        for ordinal in [-1, 60, 61, 255, 256, 1000, i32::MAX, i32::MIN] {
             assert_eq!(variant_to_string(ordinal), "unknown", "{ordinal}");
         }
         assert_eq!(variant_to_string(0xFF), "unknown");

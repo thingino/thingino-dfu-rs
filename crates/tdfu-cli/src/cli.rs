@@ -286,7 +286,7 @@ fn parse_alt(raw: &str) -> Result<AltSel, String> {
 
 /// `--cpu`: resolved to a [`Variant`] at parse time, so a typo costs nothing.
 ///
-/// Resolution is [`Variant::from_cpu_arg`], which accepts all 34 loader directory names
+/// Resolution is [`Variant::from_cpu_arg`], which accepts all 35 loader directory names
 /// and the C's family aliases (`utils.c`, `dfu.c:1084-1123`). Doing it here rather than
 /// at bootstrap time is the point: the C resolves it inside `tdfu_dfu_bootstrap`, after
 /// it has opened and **claimed** the device (`dfu.c:1186, 1197`), so an unrecognised

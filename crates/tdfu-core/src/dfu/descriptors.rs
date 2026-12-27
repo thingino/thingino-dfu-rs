@@ -66,7 +66,7 @@ const BOOTROM_PRODUCT_MARKER: &str = "USB Boot Device";
 /// Hardcoded in U-Boot's `drivers/usb/gadget/g_dnl.c` (`static const char product[] =
 /// "USB download gadget"`) in all three trees this project builds loaders from, with no
 /// Ingenic call to `g_dnl_set_product` anywhere to override it; the literal is present
-/// in all 34 shipped `firmware/dfu/*/uboot.bin` loaders and `"USB Boot Device"` is
+/// in all 35 shipped `firmware/dfu/*/uboot.bin` loaders and `"USB Boot Device"` is
 /// present in none of them. Bench-confirmed on two devices in the 2026-08-22 sweep
 /// (a descriptor sweep read `iProduct 2 USB download
 /// gadget`), and the byte-exact capture in `t32lq-gadget-descriptors.txt` carries the
@@ -690,7 +690,7 @@ mod tests {
     ///
     /// U-Boot hardcodes `"USB download gadget"` in `drivers/usb/gadget/g_dnl.c` in all
     /// three trees the loaders are built from, nothing on the Ingenic side calls
-    /// `g_dnl_set_product` to change it, the literal is in all 34 shipped
+    /// `g_dnl_set_product` to change it, the literal is in all 35 shipped
     /// `firmware/dfu/*/uboot.bin` images, and the 2026-08-22 bench sweep read it back on
     /// two devices. It is corroborating evidence, never the primary signal.
     #[test]

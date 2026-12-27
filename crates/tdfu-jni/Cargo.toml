@@ -18,7 +18,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 tdfu-core.workspace = true
 # `tdfu-proto` is here for one reason: `nativeVariantToString` maps a `tdfu_variant_t`
-# wire ordinal (the 59-entry table the dfu-remote daemon sends) to a name, which is
+# wire ordinal (the 60-entry table the dfu-remote daemon sends) to a name, which is
 # `WireVariant`, not `tdfu-core`'s 34-entry loader `Variant`.
 tdfu-proto.workspace = true
 tdfu-usb.workspace = true

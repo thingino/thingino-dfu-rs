@@ -28,7 +28,7 @@ let booting = null;
 let onLog = function () {};
 let onProgress = function () {};
 
-/* The 59-entry ordinal table, fetched once at init. It is the
+/* The 60-entry ordinal table, fetched once at init. It is the
  * frozen wire table, not a JS copy: `remote.js` resolves DISCOVER's ordinals
  * through variantName() so there is no hand-kept list here to drift from the
  * protocol as loaders are added. */

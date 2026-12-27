@@ -312,7 +312,8 @@ static FAMILY_TABLES: &[FamilyTable] = &[
             // Bench 2026-08-22, Wyze V2: soc_id 0x12000002, sub1 0x22220000.
             Row::new(0x2222, "T20X", Variant::T20x, None, Bench), // soc:124 — 128 MB
             Row::new(0x3333, "T20L", Variant::T20l, None, Vendor), // soc:125
-            Row::new(0x6666, "T20Z", Variant::T20n, None, Vendor), // soc:126 — no t20z loader
+            // Bench 2026-12-26: soc_id 0x12000002, sub1 0x66660000.
+            Row::new(0x6666, "T20Z", Variant::T20z, None, Bench), // soc:126, 128 MB at 400 MHz
         ],
         fallback_chip: "T20",
         fallback_variant: Variant::T20n, // the 64 MB base part

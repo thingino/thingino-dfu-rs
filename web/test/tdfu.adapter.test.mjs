@@ -53,10 +53,11 @@ test('init wires the sinks and exposes the frozen ordinal table', async () => {
 
     // Three ordinals as literals, from the frozen table itself: a change to both
     // the Rust and the check above still has to explain these.
-    assert.equal(names.length, 59, 'the table is 59 entries');
+    assert.equal(names.length, 60, 'the table is 60 entries');
     assert.equal(names[0], 't10');
     assert.equal(names[6], 't31x');
     assert.equal(names[58], 'a1n');
+    assert.equal(names[59], 't20z');
 
     // 0xFF is outside the table on purpose, so that a daemon which
     // does not know a device's SoC says so instead of guessing t31x.

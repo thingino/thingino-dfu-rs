@@ -113,7 +113,7 @@ pub enum GradeSource {
 
 /// One loader directory under `firmware/dfu/`.
 ///
-/// Exactly the 34 that exist in the pinned loader release and nothing
+/// Exactly the 35 that exist in the pinned loader release and nothing
 /// else. A chip whose grade has no loader of its own resolves to its family's
 /// conservative loader and the caller is told so — see
 /// [`Detection::caveat`](crate::model::Detection::caveat).
@@ -132,6 +132,8 @@ pub enum Variant {
     T20n,
     /// `t20x` — 128 MB.
     T20x,
+    /// `t20z`: 128 MB DDR2, run at 400 MHz.
+    T20z,
     /// `t21hp`. Never auto-selected: no grade code maps to it.
     T21hp,
     /// `t21n` — every T21 grade resolves here.
@@ -192,13 +194,14 @@ pub enum Variant {
 
 impl Variant {
     /// Every loader directory that exists, in the order they are declared.
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::A1n,
         Self::T10l,
         Self::T10n,
         Self::T20l,
         Self::T20n,
         Self::T20x,
+        Self::T20z,
         Self::T21hp,
         Self::T21n,
         Self::T23dl,
@@ -239,6 +242,7 @@ impl Variant {
             Self::T20l => "t20l",
             Self::T20n => "t20n",
             Self::T20x => "t20x",
+            Self::T20z => "t20z",
             Self::T21hp => "t21hp",
             Self::T21n => "t21n",
             Self::T23dl => "t23dl",
@@ -276,7 +280,7 @@ impl Variant {
         match self {
             Self::A1n => Family::A1,
             Self::T10l | Self::T10n => Family::T10,
-            Self::T20l | Self::T20n | Self::T20x => Family::T20,
+            Self::T20l | Self::T20n | Self::T20x | Self::T20z => Family::T20,
             Self::T21hp | Self::T21n => Family::T21,
             Self::T23dl | Self::T23dn | Self::T23n | Self::T23nhp | Self::T23nlp | Self::T23x | Self::T23zn => {
                 Family::T23
@@ -441,7 +445,7 @@ mod tests {
         }
     }
 
-    /// The 34 are the 34 that exist — checked against the fetched loader tree rather
+    /// The 35 are the 35 that exist — checked against the fetched loader tree rather
     /// than transcribed and hoped for.
     ///
     /// Skipped when the tree is absent, because it is fetched and not vendored.
@@ -556,7 +560,7 @@ mod tests {
         }
     }
 
-    /// Every loader directory is its own `--cpu` name, all 34 of them.
+    /// Every loader directory is its own `--cpu` name, all 35 of them.
     #[test]
     fn every_loader_dir_is_accepted_as_a_cpu_arg() {
         for variant in Variant::ALL {

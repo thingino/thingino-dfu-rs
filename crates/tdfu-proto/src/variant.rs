@@ -1,8 +1,8 @@
-//! The frozen 59-entry variant ordinal table.
+//! The frozen 60-entry variant ordinal table.
 
 /// A variant as a wire ordinal.
 ///
-/// The table is **frozen and append-only**: new variants take 59, 60, … Protocol
+/// The table is **frozen and append-only**: new variants take 60, 61, … Protocol
 /// version stays 1. It is kept not because any shipped C binary must still be served —
 /// that requirement was withdrawn — but because two independent
 /// implementations already agree on it and changing it is churn.
@@ -15,7 +15,7 @@ pub struct WireVariant(pub u8);
 
 impl WireVariant {
     /// How many ordinals the frozen table has.
-    pub const COUNT: u8 = 59;
+    pub const COUNT: u8 = 60;
 
     /// The ordinal for "this device's variant is not known".
     ///
@@ -33,7 +33,7 @@ impl WireVariant {
 
     /// The ordinal for a name.
     ///
-    /// Accepts the 59 table names **plus** the three input-only aliases the C accepted
+    /// Accepts the 60 table names **plus** the three input-only aliases the C accepted
     /// (`c100` → 8, `t41zn` → 22, `t40nn` → 57); [`name`](WireVariant::name) never emits
     /// them. An unknown name is `None`: the C's silent `t31x` default is
     /// **not** reproduced, because a wrong loader is a dead DDR init, and
@@ -67,7 +67,7 @@ static NAMES: [&str; WireVariant::COUNT as usize] = [
     "x1700", "x2000", "x2100", "x2600", "t31al", "t40xp", "t23dl", "t41_ddr3", "t41n", "t41nq", "t41l", "t41lq",
     "t41a", "t41zl", "t41zx", "t32_ddr3", "t10n", "t10l", "t20n", "t20x", "t20l", "t21n", "t21hp", "t23n", "t23dn",
     "t23nhp", "t23nlp", "t23x", "t23zn", "t30n", "t30x", "t30l", "t30a", "t31n", "t31l", "t32lq", "t32nq", "t32vn",
-    "t32vnp", "t32vx", "t32xq", "t33", "t40n", "a1n",
+    "t32vnp", "t32vx", "t32xq", "t33", "t40n", "a1n", "t20z",
 ];
 
 /// The three spellings the C accepts as input and never prints
@@ -91,7 +91,7 @@ mod tests {
 
     /// An independent transcription of the table, kept apart from `NAMES` on
     /// purpose: two copies that must agree is the whole point of the pin.
-    const FROZEN: [(u8, &str); 59] = [
+    const FROZEN: [(u8, &str); 60] = [
         (0, "t10"),
         (1, "t20"),
         (2, "t21"),
@@ -151,6 +151,7 @@ mod tests {
         (56, "t33"),
         (57, "t40n"),
         (58, "a1n"),
+        (59, "t20z"),
     ];
 
     /// Both directions, every ordinal, against the literal above.
@@ -216,17 +217,17 @@ mod tests {
         assert_eq!(WireVariant::from_name("T31X "), None);
     }
 
-    /// Every accepted spelling: 59 names + exactly 3 aliases = 62, and no two names
+    /// Every accepted spelling: 60 names + exactly 3 aliases = 63, and no two names
     /// share an ordinal by accident.
     #[test]
-    fn the_accepted_spellings_are_exactly_sixty_two() {
+    fn the_accepted_spellings_are_exactly_sixty_three() {
         let mut spellings: Vec<&str> = FROZEN.iter().map(|(_, name)| *name).collect();
         spellings.extend(ALIASES.iter().map(|(alias, _)| *alias));
         spellings.sort_unstable();
         let count = spellings.len();
         spellings.dedup();
         assert_eq!(spellings.len(), count, "a spelling is listed twice");
-        assert_eq!(count, 62);
+        assert_eq!(count, 63);
         for spelling in spellings {
             assert!(WireVariant::from_name(spelling).is_some(), "{spelling}");
         }
@@ -234,7 +235,7 @@ mod tests {
 
     #[test]
     fn the_table_is_the_frozen_size_and_unknown_sits_outside_it() {
-        assert_eq!(WireVariant::COUNT, 59, "frozen, append-only");
+        assert_eq!(WireVariant::COUNT, 60, "frozen, append-only");
         assert_ne!(
             WireVariant::UNKNOWN,
             WireVariant(6),

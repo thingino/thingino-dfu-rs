@@ -20,7 +20,7 @@
 //! reported as a T31X, and the shipped CLI then renders that name and will send it back
 //! as a `--cpu` value, which is how the wrong loader gets picked.
 //! Here a variant that is not known is
-//! [`WireVariant::UNKNOWN`] (`0xFF`), which is outside the frozen 59-entry table and
+//! [`WireVariant::UNKNOWN`] (`0xFF`), which is outside the frozen 60-entry table and
 //! renders as `unknown` in every client, and which no client can send back because it
 //! has no name.
 //!
@@ -69,7 +69,7 @@ const fn stage_byte(stage: Option<Stage>) -> u8 {
 ///
 /// [`Variant::loader_dir`] is the name and [`WireVariant::from_name`] is the table; a
 /// name that is not in it cannot be put on the wire as an ordinal, so it is
-/// [`WireVariant::UNKNOWN`]. All 34 core variants are in the 59-entry table, pinned by
+/// [`WireVariant::UNKNOWN`]. All 35 core variants are in the 60-entry table, pinned by
 /// `every_core_variant_has_a_wire_ordinal`.
 fn wire_variant(variant: Variant) -> WireVariant {
     WireVariant::from_name(variant.loader_dir()).unwrap_or(WireVariant::UNKNOWN)
@@ -476,7 +476,7 @@ mod tests {
     }
 
     /// Every variant this tool can choose has an ordinal in the frozen
-    /// 59-entry table, so `wire_variant` never has to fall back.
+    /// 60-entry table, so `wire_variant` never has to fall back.
     #[test]
     fn every_core_variant_has_a_wire_ordinal() {
         for variant in Variant::ALL {

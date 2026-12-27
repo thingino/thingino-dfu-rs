@@ -105,7 +105,7 @@ pub fn version_line() -> String {
     tdfu_core::build::version_line()
 }
 
-/// Every loader name in the frozen 59-entry ordinal table the `DISCOVER` reply indexes.
+/// Every loader name in the frozen 60-entry ordinal table the `DISCOVER` reply indexes.
 ///
 /// Ordinal *n* is at index *n*, so `remote.js` can render a `DISCOVER` entry's variant
 /// byte by indexing. `WireVariant::UNKNOWN` (`0xFF`) is outside the table and outside

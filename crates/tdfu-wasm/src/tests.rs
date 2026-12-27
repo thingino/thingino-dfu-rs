@@ -9,14 +9,14 @@ use crate::variant_name_table;
 
 #[test]
 fn variant_names_cover_the_whole_table() {
-    // The wire ordinal table is frozen at 59 entries and `remote.js` indexes it by ordinal,
+    // The wire ordinal table is frozen at 60 entries and `remote.js` indexes it by ordinal,
     // so a hole would render a device's variant as the empty string and a length change
     // would shift every name after it.
     let names = variant_name_table();
     assert_eq!(
         u8::try_from(names.len()),
         Ok(tdfu_proto::WireVariant::COUNT),
-        "the table is 59 entries and the page indexes it by ordinal"
+        "the table is 60 entries and the page indexes it by ordinal"
     );
     for (ordinal, name) in names.iter().enumerate() {
         assert!(!name.is_empty(), "ordinal {ordinal} has no name");

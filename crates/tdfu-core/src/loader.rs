@@ -83,7 +83,7 @@ impl Loaders {
 
 /// The directory a variant's loaders live in: `<root>/dfu/<variant_dir>`.
 ///
-/// [`Variant::loader_dir`](crate::model::Variant::loader_dir) is the name, and all 34
+/// [`Variant::loader_dir`](crate::model::Variant::loader_dir) is the name, and all 35
 /// of them are checked against the fetched tree by
 /// `variant_all_matches_the_pinned_loader_tree`.
 #[must_use]
@@ -101,7 +101,7 @@ pub fn directory(root: impl AsRef<Path>, variant: Variant) -> PathBuf {
 ///
 /// The choice is made **by what is on disk, never by family** — which is what the C
 /// does (`firmware_file_check_readable` at `dfu.c:1214`, no variant test anywhere near
-/// it) and what the shipped tree requires: 28 of its 34 directories ship `tpl.bin`,
+/// it) and what the shipped tree requires: 29 of its 35 directories ship `tpl.bin`,
 /// including every T23, T31 and T32, and only `a1n`, `t33`, `t40n`, `t40xp`, `t41lq`
 /// and `t41nq` ship `spl.bin`. Naming only the four capped families describes *why*
 /// TPLs exist rather than *which* directories have one;
@@ -258,7 +258,7 @@ mod tests {
     /// The pick is by file, never by family.
     ///
     /// The C has no variant test near `firmware_file_check_readable` (`dfu.c:1213-1216`),
-    /// and the shipped tree needs none: 28 of its 34 directories carry `tpl.bin`,
+    /// and the shipped tree needs none: 29 of its 35 directories carry `tpl.bin`,
     /// including every T23, T31 and T32, while only
     /// T10/T20/T21/T30 are capped. A family gate would refuse the TPL that every T23, T31 and T32
     /// directory actually ships.

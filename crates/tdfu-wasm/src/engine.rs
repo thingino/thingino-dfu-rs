@@ -104,7 +104,7 @@ pub fn version() -> String {
     crate::version_line()
 }
 
-/// `variantNames()`: the frozen 59-entry ordinal table a `DISCOVER` reply indexes.
+/// `variantNames()`: the frozen 60-entry ordinal table a `DISCOVER` reply indexes.
 ///
 /// Ordinal *n* at index *n*, for `remote.js` to render a `DISCOVER` entry's variant byte.
 #[wasm_bindgen(js_name = variantNames)]
@@ -1048,7 +1048,7 @@ mod tests {
         // reaches and the host suite otherwise never calls.
         assert_eq!(super::version(), crate::version_line());
         assert_eq!(super::variant_names(), crate::variant_name_table());
-        assert_eq!(super::variant_names().len(), 59);
+        assert_eq!(super::variant_names().len(), 60);
     }
 
     #[test]
