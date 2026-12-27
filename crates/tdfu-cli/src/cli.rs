@@ -116,7 +116,8 @@ pub struct Cli {
     pub diag: bool,
 
     /// Save the bootrom's 32 KiB mask ROM from a bootrom device to FILE (read-only).
-    #[arg(long = "dump-rom", value_name = "FILE", action = ArgAction::Set, overrides_with = "dump_rom")]
+    // Hidden on purpose: kept out of --help and the README.
+    #[arg(long = "dump-rom", value_name = "FILE", action = ArgAction::Set, overrides_with = "dump_rom", hide = true)]
     pub dump_rom: Option<PathBuf>,
 
     /// Which device to operate on, as numbered by `-l`.
@@ -1187,6 +1188,18 @@ mod tests {
         let plan = parse(&["--spl", "spl.bin", "--uboot", "u.bin"])?.into_plan()?;
         assert_eq!(plan.actions, vec![Action::Bootstrap(BootstrapTrigger::Requested)]);
         Ok(())
+    }
+
+    /// `--dump-rom` works but is not advertised.
+    #[test]
+    fn fe_cli_dump_rom_is_not_in_help() {
+        let mut command = Cli::command();
+        for help in [
+            command.render_help().to_string(),
+            command.render_long_help().to_string(),
+        ] {
+            assert!(!help.contains("dump-rom"), "--dump-rom reached --help:\n{help}");
+        }
     }
 
     /// `--dump-rom` takes a file, composes with `-l`, and is refused beside a transfer.

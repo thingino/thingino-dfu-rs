@@ -18,14 +18,12 @@ built from.
 
 - Identifies the SoC of a camera in USB boot mode from three register reads, with nothing
   uploaded and nothing executed on the device. Every family the loaders cover is known:
-  T10, T20, T21, T23, T30, T31, T32, T33, T40, T41 and A1, 34 loader variants in all.
+  T10, T20, T21, T23, T30, T31, T32, T33, T40, T41 and A1, 35 loader variants in all.
 - Bootstraps the camera: uploads the stage-1 image and U-Boot, which re-enumerates as a
   DFU gadget.
 - Reads the flash, writes an image with an optional read-back verify, erases, and reboots,
   all over DFU.
 - Reads the eFuse, serial and secure-boot state of a bootrom device, read-only (`--diag`).
-- Saves the 32 KiB bootrom of a bootrom device to a file, read-only (`--dump-rom FILE`);
-  the web flasher offers it only behind `?rom` in the URL.
 - Does all of it locally over USB, through a daemon on another machine, or from a browser.
 
 ## Install
@@ -97,7 +95,6 @@ thingino-dfu -w image.bin --verify      # write, then read back and compare
 thingino-dfu --erase -w image.bin       # erase the whole flash first (NAND, or a smaller image)
 thingino-dfu -w image.bin --reboot      # reboot when everything else is done
 thingino-dfu --diag                     # eFuse, serial and secure-boot state, read-only
-thingino-dfu --dump-rom bootrom.bin     # the 32 KiB bootrom, read-only; prints its md5 and sha256
 ```
 
 Operations run in a fixed order whatever order they are typed in: bootstrap, erase, write,
